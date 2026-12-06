@@ -1,6 +1,7 @@
 import { createGlass, engine } from './lib/components.js';
 
-const APP_VERSION = 'v51'; // 更新するたびに上げる(sw.js の CACHE と揃える)
+const APP_VERSION = 'v53'; // 更新するたびに上げる(sw.js の CACHE と揃える)
+const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 /* ============ ユーティリティ ============ */
 const DLOG = [];
 const dlog = (lv, ...a) => {
@@ -432,7 +433,6 @@ np.innerHTML = `
     <div class="vol">${ic('spk')}<input type="range" id="vol" min="0" max="1" step="0.01" value="1">${ic('spkw')}</div>
     <div class="npfoot"><button data-n="route" aria-label="AirPlay" class="rt"><i class="rti">${ic('airaudio')}</i><small id="npdev"></small></button><span class="fr2"><button data-n="lyrics" aria-label="Lyrics">${ic('qbub')}</button><button data-n="queue" aria-label="Queue">${ic('list')}</button></span></div>
   </div></div>`;
-np.insertAdjacentHTML('beforeend', `<div id="lyoff" class="lyoff"><button data-lo="-0.5" aria-label="-0.5s">−0.5s</button><span id="lyoffv">+0.0s</span><button data-lo="0.5" aria-label="+0.5s">+0.5s</button><button data-lo="reset">${ja ? 'リセット' : 'Reset'}</button></div>`);
 let seeking = false;
 const seek = $('#seek'), vol = $('#vol');
 const setP = (el, v) => el.style.setProperty('--p', v + '%');
@@ -507,7 +507,7 @@ function npPanel(mode) {
     el.innerHTML = `<div class="ly">${ja ? '歌詞を検索中…' : 'Searching lyrics…'}</div>`;
     fetchLyrics(tr).then(L => {
       if (!cur() || cur().id !== tr.id || !np.classList.contains('mode-lyrics')) return;
-      if (L && L.synced && tr.src !== 'itunes') { lyLines = L.synced; np.classList.add('lyon'); lyoffShow(tr); el.innerHTML = `<div class="lyw">${L.synced.map(l => `<div class="lyl" data-t="${l.t}">${esc(l.x) || '♪'}</div>`).join('')}</div>`; lyBuild(); }
+      if (L && L.synced && tr.src !== 'itunes') { lyLines = L.synced; np.classList.add('lyon'); el.innerHTML = `<div class="lyw">${L.synced.map(l => `<div class="lyl" data-t="${l.t}">${esc(l.x) || '♪'}</div>`).join('')}</div>`; lyBuild(); }
       else if (L && (L.plain || L.synced)) { const txt = L.plain || L.synced.map(l => l.x).join('\n'); el.innerHTML = `<div class="lyw lyp">${esc(txt).replace(/\n/g, '<br>')}</div>`; }
       else el.innerHTML = `<div class="ly">${t('lyrics')}</div>`;
       lyricSync(true);
@@ -529,11 +529,15 @@ function openNP(m) {
   if (!cur()) return;
   if (cur().src !== 'youtube' && YTB.shown) ytReveal(false);
   np.classList.add('open'); document.body.classList.add('np-open');
+  $('#theme-color')?.setAttribute('content', '#10131c');
   if (m) { np.classList.remove('mode-lyrics', 'mode-queue'); npMode(m); }
 }
-function closeNP() { np.classList.remove('open'); document.body.classList.remove('np-open'); }
+function closeNP() {
+  np.classList.remove('open'); document.body.classList.remove('np-open');
+  $('#theme-color')?.setAttribute('content', effDark() ? '#000000' : '#ffffff');
+}
 let sy = null;
-np.addEventListener('touchstart', e => { if (!e.target.closest('input,.nppanel,.lyoff')) sy = e.touches[0].clientY; }, { passive: true });
+np.addEventListener('touchstart', e => { if (!e.target.closest('input,.nppanel')) sy = e.touches[0].clientY; }, { passive: true });
 np.addEventListener('touchmove', e => { if (sy == null) return; const dy = e.touches[0].clientY - sy; if (dy > 0) { np.style.transition = 'none'; np.style.transform = `translateY(${dy}px) scale(${1 - dy / 3000})`; } }, { passive: true });
 np.addEventListener('touchend', e => { if (sy == null) return; const dy = e.changedTouches[0].clientY - sy; sy = null; np.style.transition = ''; np.style.transform = ''; if (dy > 120) closeNP(); });
 
@@ -551,8 +555,6 @@ mini.addEventListener('click', e => {
   else ctl(k);
 });
 np.addEventListener('click', e => {
-  const lo = e.target.closest('[data-lo]');
-  if (lo) { const tr = cur(); if (!tr) return; const o = LS.get('lyoff', {}); const v = lo.dataset.lo === 'reset' ? 0 : Math.round((lyOff(tr) + +lo.dataset.lo) * 10) / 10; if (v) o[tr.id] = v; else delete o[tr.id]; LS.set('lyoff', o); lyoffShow(tr); lyricSync(true); return; }
   const ll = e.target.closest('.lyl'); if (ll) { au.currentTime = +ll.dataset.t; au.play().catch(() => {}); return; }
   const b = e.target.closest('[data-n]'); if (!b) return; const k = b.dataset.n;
   if (k === 'close') closeNP(); else if (k === 'lyrics' || k === 'queue') npMode(k);
@@ -669,11 +671,14 @@ function ask(title, ph = '', val = '', ph2, allowEmpty = false) {
 /* ============ 共通UI部品 ============ */
 const reg = list => { const k = 'l' + (++S.lk); S.lists[k] = list; return k; };
 function rowHTML(tr, i, k, o = {}) {
-  return `<div class="tr${o.cur ? ' now' : ''}" data-act="play" data-l="${k}" data-i="${i}" data-tid="${esc(tr.id)}">${o.num ? `<span class="tn">${i + 1}</span>` : cov(tr, 'sm')}<div class="ti"><b>${esc(tr.title)}</b><small>${esc(tr.artist)}${tr.album && !o.noAlbum ? ' — ' + esc(tr.album) : ''}</small></div><span class="td">${tr.dur ? fmt(tr.dur) : ''}</span>${o.qrm ? `<button class="ib" data-act="qrm" data-i="${i}" aria-label="Remove">${ic('xmark')}</button>` : o.noMore ? '' : `<button class="ib" data-act="more" data-l="${k}" data-i="${i}" aria-label="More">${ic('ellipsis')}</button>`}</div>`;
+  const sub = o.kind
+    ? `${ja ? '曲' : 'Song'} · ${esc(tr.artist)}${tr.album && !o.noAlbum ? ' · ' + esc(tr.album) : ''}`
+    : `${esc(tr.artist)}${tr.album && !o.noAlbum ? ' — ' + esc(tr.album) : ''}`;
+  return `<div class="tr${o.cur ? ' now' : ''}" data-act="play" data-l="${k}" data-i="${i}" data-tid="${esc(tr.id)}">${o.num ? `<span class="tn">${i + 1}</span>` : cov(tr, 'sm')}<div class="ti"><b>${esc(tr.title)}</b><small>${sub}</small></div><span class="td">${tr.dur ? fmt(tr.dur) : ''}</span>${o.qrm ? `<button class="ib" data-act="qrm" data-i="${i}" aria-label="Remove">${ic('xmark')}</button>` : o.noMore ? '' : `<button class="ib" data-act="more" data-l="${k}" data-i="${i}" aria-label="More">${ic('ellipsis')}</button>`}</div>`;
 }
 function rows(list, o = {}) {
   const k = reg(list), c = cur();
-  return `<div class="tl">${list.map((tr, i) => rowHTML(tr, i, k, { ...o, cur: c && c.id === tr.id })).join('')}</div>`;
+  return `<div class="tl${o.cls ? ' ' + o.cls : ''}">${list.map((tr, i) => rowHTML(tr, i, k, { ...o, cur: c && c.id === tr.id })).join('')}</div>`;
 }
 const head = (title, right = '', back) => `<header class="ph"><div class="ph-l">${back ? `<button class="ib backb" data-act="back" aria-label="Back">${ic('chevl')}</button>` : ''}<h1>${esc(title)}</h1></div><div class="pha">${right}<button class="pav" data-act="account" aria-label="Account">${ic('person')}</button></div></header>`;
 const spinner = `<div class="ctr"><svg class="ios-spin" viewBox="0 0 40 40" aria-label="Loading">${[...Array(8)].map((_, i) => `<rect x="18" y="2.500" width="4" height="10" rx="2" transform="rotate(${i * 45} 20 20)" opacity="${(.18 + i * .115).toFixed(2)}"/>`).join('')}</svg></div>`;
@@ -705,17 +710,18 @@ function playerMenu(tr, x, y) {
   const pls = playlists.filter(p => !p.folder).map(p => ({ label: p.name, icon: 'plnote', act: async () => { await addToLib(r, true); p.songs = p.songs || []; if (!p.songs.includes(r.id)) p.songs.push(r.id); saveAll(); toast(t('added')); } })).concat([{ label: t('newPl'), icon: 'plus', act: async () => { const n = await ask(t('newPl'), t('plName')); if (n) { await addToLib(r, true); playlists.push({ id: uid('pl'), name: n, songs: [r.id] }); saveAll(); renderSidebar(); toast(t('added')); } } }]);
   const items = [
     { row: [
-      { label: isFav ? (ja ? '解除' : 'Unfav') : (ja ? 'お気に入り' : 'Favorite'), icon: isFav ? 'starfill' : 'star', on: isFav, act: () => toggleFav(r) },
-      { label: ja ? '次に再生' : 'Play Next', icon: 'playnext', act: () => { P.q.splice(P.i + 1, 0, r); toast(t('added')); } },
+      { label: isFav ? (ja ? 'お気に入り解除' : 'Unfavorite') : (ja ? 'お気に入り' : 'Favorite'), icon: isFav ? 'starfill' : 'star', on: isFav, act: () => toggleFav(r) },
       { label: ja ? '共有' : 'Share', icon: 'share', act: () => doShare(r.title, r.title + ' - ' + r.artist, shareUrl(r)) },
     ] },
     '-',
+    { label: ja ? '次に再生' : 'Play Next', icon: 'playnext', act: () => { P.q.splice(P.i + 1, 0, r); toast(t('added')); } },
     { label: ja ? 'プレイリストに追加' : 'Add to Playlist', icon: 'pladd', sub: pls },
     '-',
   ];
   if (r.cid || r.album) items.push({ label: ja ? 'アルバムへ移動' : 'Go to Album', note: r.album || '', icon: 'albsq', act: () => { if (r.cid) { closeNP(); go('ialbum:' + r.cid); } else { closeNP(); S.q = r.album || ''; go('search'); } } });
   items.push({ label: ja ? 'アーティストへ移動' : 'Go to Artist', note: r.artist || '', icon: 'mic', act: () => { closeNP(); go('iartist:' + r.artist); } });
   items.push({ label: ja ? '歌詞をすべて表示' : 'View Full Lyrics', icon: 'qbub', act: () => { openNP('lyrics'); } });
+  items.push(lyricOffsetItem(r));
   items.push('-', { label: ja ? 'おすすめを減らす' : 'Suggest Less Like This', icon: 'thumbd', act: () => { const d = LS.get('dis', []); if (!d.includes(r.id)) d.push(r.id); LS.set('dis', d); toast(ja ? 'おすすめを減らします' : 'Got it — fewer suggestions like this'); } });
   items.push('-');
   items.push({ label: ja ? 'ダウンロードしたものを削除' : 'Remove Download', icon: 'xcirc', dim: !(r.blob && r.dl), act: async () => { if (!(r.blob && r.dl)) return toast(ja ? 'ダウンロードされていません' : 'Not downloaded'); const o = { ...r }; delete o.blob; delete o.dl; dropUrls(o.id); lib.set(o.id, o); await idb.put(o); toast(ja ? 'ダウンロードを削除しました' : 'Download removed'); render(); } });
@@ -731,11 +737,11 @@ function trackMenu(tr, x, y, list, fromPlayer) {
   const r = resolve(tr), inl = lib.has(r.id), isFav = favs.has(r.id);
   const items = [
     { row: [
-      { label: isFav ? (ja ? '解除' : 'Unfav') : (ja ? 'お気に入り' : 'Favorite'), icon: isFav ? 'starfill' : 'star', on: isFav, act: () => toggleFav(r) },
-      { label: t('playNext'), icon: 'playnext', act: () => { P.q.splice(P.i + 1, 0, r); if (P.i < 0) { P.i = 0; load(); } toast(t('added')); } },
+      { label: isFav ? (ja ? 'お気に入り解除' : 'Unfavorite') : (ja ? 'お気に入り' : 'Favorite'), icon: isFav ? 'starfill' : 'star', on: isFav, act: () => toggleFav(r) },
       { label: ja ? '共有' : 'Share', icon: 'share', act: () => doShare(r.title, r.title + ' - ' + r.artist, shareUrl(r)) },
     ] },
     '-',
+    { label: t('playNext'), icon: 'playnext', act: () => { P.q.splice(P.i + 1, 0, r); if (P.i < 0) { P.i = 0; load(); } toast(t('added')); } },
     { label: t('playLast'), icon: 'playlast', act: () => { P.q.push(r); if (P.i < 0) { P.i = 0; load(); } toast(t('added')); } },
     { label: t('addPl'), icon: 'pladd', sub: playlists.filter(p => !p.folder).map(p => ({ label: p.name, icon: 'plnote', act: async () => { await addToLib(r, true); p.songs = p.songs || []; if (!p.songs.includes(r.id)) p.songs.push(r.id); saveAll(); toast(t('added')); } })).concat([{ label: t('newPl'), icon: 'plus', act: async () => { const n = await ask(t('newPl'), t('plName')); if (n) { await addToLib(r, true); playlists.push({ id: uid('pl'), name: n, songs: [r.id] }); saveAll(); renderSidebar(); toast(t('added')); } } }]) },
     '-',
@@ -785,7 +791,8 @@ const isPhone = () => /iPhone|iPod/.test(navigator.userAgent) || innerWidth <= 7
 function vLibrary(el) {
   const recentAdded = allSongs().sort((a, b) => (b.added || 0) - (a.added || 0)).slice(0, 8);
   const k = reg(recentAdded);
-  el.innerHTML = head(t('library'))
+  const libPill = `<div class="lib-pill glass"><button class="ib" data-act="go" data-r="playlists" aria-label="${t('playlists')}">${ic('pladd')}</button><button class="ib" data-act="account" aria-label="${t('library')}">${ic('checklist')}</button></div>`;
+  el.innerHTML = head(t('library'), libPill)
     + `<div class="tl libl">${LIBN.map(([r, i, l]) => `<div class="tr" data-act="go" data-r="${r}"><span class="lic">${ic(i)}</span><div class="ti"><b>${t(l)}</b></div>${ic('chevr')}</div>`).join('')}<div class="tr" data-act="go" data-r="playlists"><span class="lic">${ic('grid')}</span><div class="ti"><b>${t('allPl')}</b></div>${ic('chevr')}</div><div class="tr" data-act="go" data-r="fav"><span class="lic">${ic('star')}</span><div class="ti"><b>${t('fav')}</b></div>${ic('chevr')}</div></div>`
     + (recentAdded.length ? `<h2>${t('recentAdded')}</h2><div class="grid">${recentAdded.map((tr, i) => tile(null, tr.title, tr.artist, `data-act="play" data-l="${k}" data-i="${i}"`, tr)).join('')}</div>` : '');
 }
@@ -853,7 +860,8 @@ function qOpen(pid, x, pressed) {
   qClone = row.cloneNode(true); qClone.removeAttribute('style'); qClone.className = 'ptc'; qClone.style.width = row.offsetWidth + 'px';
   const lv = $('.lensv', lens); lv.prepend(qClone);
   if (glassOn()) {
-    const opts = { hidden: false, refraction: 16 * ST.refr, bezel: .72, curvature: 3.5, ior: 1.5, chroma: .14, specular: .78, specularWidth: 2, saturate: 1.35 };
+    const wk = engine === 'webkit';
+    const opts = { hidden: false, refraction: 16 * ST.refr, bezel: .72, curvature: 3.5, ior: 1.5, chroma: wk ? 0 : .14, blur: 0, saturate: wk ? 1 : 1.35, brightness: 1, specular: .78, specularWidth: 2 };
     if (!qGlass) qGlass = createGlass(lv, { fit: true, ...opts });
     else qGlass.update(opts);
   } else if (qGlass) qGlass.update({ hidden: true });
@@ -909,12 +917,18 @@ function renderSidebar() {
   renderTop(); renderPhone();
   const ni = (r, icon, label, extra = '') => `<button class="ni${S.route === r ? ' on' : ''}" data-act="go" data-r="${r}">${ic(icon)}<span>${esc(label)}</span>${extra}</button>`;
   const grp = (id, label, body) => `<button class="sg${S.col[id] ? ' c' : ''}" data-act="col" data-id="${id}"><span>${label}</span>${ic('chevd')}</button><div class="sgc${S.col[id] ? ' c' : ''}"><div>${body}</div></div>`;
-  const pinHTML = pins.length ? pins.map((p, i) => `<button class="ni${S.route === p.r ? ' on' : ''}" data-act="${S.edit ? 'unpin' : 'go'}" data-r="${esc(p.r)}" data-i="${i}">${S.edit ? `<span class="rm">${ic('xmark')}</span>` : ic(p.r === 'fav' ? 'star' : p.r.startsWith('pl') || p.r.startsWith('folder') ? 'plnote' : 'stack')}<span>${esc(p.name)}</span></button>`).join('') : '';
+  const pinThumb = r => {
+    if (!r.startsWith('pl:')) return null;
+    const p = playlists.find(x => x.id === r.slice(3));
+    const tr = p && plSongs(p).find(x => artUrl(x));
+    return tr ? `<span class="pin-cov" style="background-image:${esc(cssUrl(artUrl(tr)))}"></span>` : null;
+  };
+  const pinHTML = pins.length ? pins.map((p, i) => `<button class="ni${S.route === p.r ? ' on' : ''}" data-act="${S.edit ? 'unpin' : 'go'}" data-r="${esc(p.r)}" data-i="${i}">${S.edit ? `<span class="rm">${ic('xmark')}</span>` : (pinThumb(p.r) || ic(p.r === 'fav' ? 'star' : p.r.startsWith('pl') || p.r.startsWith('folder') ? 'plnote' : 'stack'))}<span>${esc(p.name)}</span></button>`).join('') : '';
   const pl = playlists.filter(p => !p.parent).map(p => ni((p.folder ? 'folder:' : 'pl:') + p.id, p.folder ? 'folder' : 'plnote', p.name)).join('');
   const sb = $('#sidebar');
   const bg = sb.querySelector(':scope > .lg-lens-bg');
   sb.innerHTML = `
-    <div class="sbh"><button class="ib round" data-act="mode" data-m="tabs" aria-label="Tab bar">${ic('tabbar')}</button></div>
+    <div class="sbh"><button class="sb-edit" data-act="edit">${S.edit ? t('done') : (ja ? '編集' : 'Edit')}</button><button class="ib round" data-act="mode" data-m="tabs" aria-label="Tab bar">${ic('tabbar')}</button></div>
     <div class="sbscroll">${NAV.map(([r, i, l]) => ni(r, i, t(l))).join('')}
       ${grp('lib', t('library'), `<button class="sg sgi${S.col.pins ? ' c' : ''}" data-act="col" data-id="pins">${ic('pin')}<span>${t('pins')}</span>${ic('chevd')}</button><div class="sgc${S.col.pins ? ' c' : ''}"><div>${pinHTML}</div></div>` + LIBN.map(([r, i, l]) => ni(r, i, t(l))).join(''))}
       ${grp('pls', t('playlists'), ni('playlists', 'grid9', t('allPl')) + ni('fav', 'favtile', t('fav')) + pl)}
@@ -952,10 +966,11 @@ function ytShelves(el, tok) {
 }
 async function vHome(el, _, tok) {
   const nm = uname || t('name');
-  const station = `<div class="pick station" data-act="station" data-term="__mix"><svg class="art" viewBox="0 0 100 133" preserveAspectRatio="xMidYMid slice"><polygon points="-6,6 62,66 -6,126" fill="#ffb11f"/><polygon points="6,28 42,66 6,104" fill="#ff7a1a"/><polygon points="14,44 28,66 14,88" fill="#ff4d2e"/></svg><small>${t('madeFor')}</small><b>${esc(nm)}${t('station')}</b></div>`;
-  const mood = `<div class="pick mood" data-act="station" data-term="${ja ? 'リラックス' : 'relax chill'}"><svg class="art" viewBox="0 0 100 133" preserveAspectRatio="xMidYMid slice"><g fill="none" stroke="#fff" stroke-width="1.4" opacity=".9"><ellipse cx="55" cy="26" rx="22" ry="9"/><ellipse cx="50" cy="50" rx="36" ry="14"/><ellipse cx="46" cy="82" rx="44" ry="20"/></g></svg><small>${t('moodFor')}</small><b>${t('relax')}</b><p>${t('relaxD')}</p></div>`;
-  const rp = topTracks(5), replay = rp.length ? `<div class="pick replay" data-act="go" data-r="top"><i>${ja ? 'リプレイ' : 'Replay'}</i><strong>${ja ? 'あなたの<br>ベスト' : 'Your<br>Best'}</strong><small>${esc([...new Set(rp.map(x => x.artist))].slice(0, 4).join(', '))}</small></div>` : '';
-  el.innerHTML = head(t('home')) + `<h2>${t('topPicks')}</h2><div class="hs" id="picks">${replay}${station}${mood}</div>
+  const station = `<div class="pick station" data-act="station" data-term="__mix"><span class="pmusic">${ic('note1')}Music</span><svg class="art" viewBox="0 0 100 133" preserveAspectRatio="xMidYMid slice"><polygon points="-6,6 62,66 -6,126" fill="#ffb11f"/><polygon points="6,28 42,66 6,104" fill="#ff7a1a"/><polygon points="14,44 28,66 14,88" fill="#ff4d2e"/></svg><small>${t('madeFor')}</small><b>${esc(nm)}${t('station')}</b></div>`;
+  const mood = `<div class="pick mood" data-act="station" data-term="${ja ? 'リラックス' : 'relax chill'}"><span class="pmusic">${ic('note1')}Music</span><svg class="art" viewBox="0 0 100 133" preserveAspectRatio="xMidYMid slice"><g fill="none" stroke="#fff" stroke-width="1.4" opacity=".9"><ellipse cx="55" cy="26" rx="22" ry="9"/><ellipse cx="50" cy="50" rx="36" ry="14"/><ellipse cx="46" cy="82" rx="44" ry="20"/></g></svg><small>${t('moodFor')}</small><b>${t('relax')}</b><p>${t('relaxD')}</p></div>`;
+  const energy = `<div class="pick energy" data-act="station" data-term="${ja ? 'ワークアウト ダンス' : 'workout dance'}"><span class="pmusic">${ic('note1')}Music</span><svg class="art" viewBox="0 0 100 133" preserveAspectRatio="xMidYMid slice"><polygon points="62,16 20,68 46,68 32,116 82,58 54,58" fill="none" stroke="rgba(255,255,255,.78)" stroke-width="2" stroke-linejoin="round"/></svg><small>${t('moodFor')}</small><b>${ja ? 'エネルギー' : 'Energy'}</b><p>${ja ? 'ノンストップのパワーあふれるトラックと共に。' : 'Nonstop high-energy tracks to keep moving.'}</p></div>`;
+  const rp = topTracks(5), replay = rp.length ? `<div class="pick replay" data-act="go" data-r="top"><span class="pmusic">${ic('note1')}Music</span><i>${ja ? 'リプレイ' : 'Replay'}</i><strong>${ja ? 'あなたの<br>ベスト' : 'Your<br>Best'}</strong><small>${esc([...new Set(rp.map(x => x.artist))].slice(0, 4).join(', '))}</small></div>` : '';
+  el.innerHTML = head(t('home')) + `<h2>${t('topPicks')}</h2><div class="hs" id="picks">${replay}${station}${mood}${energy}</div>
     <h2 class="clk" data-act="go" data-r="history">${t('recent')} ${ic('chevr')}</h2><div id="rec"></div><div id="heavy"></div><div id="yts"></div><div id="charts"></div><div id="trend"></div>`;
   const rl = recent.map(unslim).filter(Boolean).slice(0, 14);
   if (rl.length) {
@@ -984,9 +999,13 @@ const catHTML = () => CATS.map(([n, q], i) => `<div class="cat" style="--h:${(i 
 let sTimer;
 function vSearch(el) {
   const seg = [['youtube', 'YouTube'], ['audius', 'Audius'], ['archive', 'Internet Archive'], ['commons', 'Wikimedia'], ['jamendo', 'Jamendo'], ['itunes', ja ? 'iTunes(30秒)' : 'iTunes (30s)'], ['lib', t('library')]];
-  el.innerHTML = `<div class="sbar"><label class="glass sin">${ic('search')}<input id="q" type="search" placeholder="${t('searchPh')}" value="${esc(S.q)}" autocomplete="off" enterkeyhint="search"></label><button class="ib glass sxb" data-act="sclr" aria-label="Clear">${ic('xmark')}</button><div class="seg glass">${seg.map(([k, l]) => `<button class="${S.src === k ? 'on' : ''}" data-act="seg" data-s="${k}">${l}</button>`).join('')}</div></div><div class="pseg"><div class="seg2p glass"><button class="${S.src !== 'lib' ? 'on' : ''}" data-act="seg" data-s="${S.on || 'audius'}">${ja ? 'オンライン' : 'Online'}</button><button class="${S.src === 'lib' ? 'on' : ''}" data-act="seg" data-s="lib">${t('library')}</button></div>${S.src !== 'lib' ? `<div class="chips2">${seg.slice(0, 6).map(([k, l]) => `<button class="${S.src === k ? 'on' : ''}" data-act="seg" data-s="${k}">${l}</button>`).join('')}</div>` : ''}</div><div id="res"></div>`;
-  $('#q', el).addEventListener('input', e => { S.q = e.target.value; clearTimeout(sTimer); sTimer = setTimeout(doSearch, 350); });
-  const qin = $('#q', el);
+  el.innerHTML = `<div class="sbar"><label class="glass sin${S.q ? ' hasv' : ''}">${ic('search')}<input id="q" type="search" placeholder="${t('searchPh')}" value="${esc(S.q)}" autocomplete="off" enterkeyhint="search"><button id="qclr" class="qclr" type="button" data-act="sclr" aria-label="Clear">${ic('xcircfill')}</button></label><button class="ib glass sxb" data-act="sclr" aria-label="Clear">${ic('xmark')}</button><div class="seg glass">${seg.map(([k, l]) => `<button class="${S.src === k ? 'on' : ''}" data-act="seg" data-s="${k}">${l}</button>`).join('')}</div></div><div class="pseg"><div class="seg2p glass"><button class="${S.src !== 'lib' ? 'on' : ''}" data-act="seg" data-s="${S.on || 'audius'}">${ja ? 'オンライン' : 'Online'}</button><button class="${S.src === 'lib' ? 'on' : ''}" data-act="seg" data-s="lib">${t('library')}</button></div>${S.src !== 'lib' ? `<div class="chips2">${seg.slice(0, 6).map(([k, l]) => `<button class="${S.src === k ? 'on' : ''}" data-act="seg" data-s="${k}">${l}</button>`).join('')}</div>` : ''}</div><div id="res"></div>`;
+  const qin = $('#q', el), sin = $('.sin', el);
+  qin.addEventListener('input', e => {
+    S.q = e.target.value;
+    sin?.classList.toggle('hasv', !!S.q);
+    clearTimeout(sTimer); sTimer = setTimeout(doSearch, 350);
+  });
   qin.addEventListener('change', () => rememberSearch(S.q));
   qin.addEventListener('keydown', e => { if (e.key === 'Enter') rememberSearch(S.q); });
   doSearch();
@@ -995,32 +1014,34 @@ function rememberSearch(q) { q = (q || '').trim(); if (q.length < 2) return; shi
 async function doSearch() {
   const res = $('#res'); if (!res || S.route !== 'search') return;
   const my = ++S.tok, q = S.q.trim(); S.lists = {}; S.lk = 0;
+  $('.sin')?.classList.toggle('hasv', !!S.q);
+  const sOpts = { cls: 'sres-list', kind: true };
   if (!q && S.src !== 'lib') { res.innerHTML = (shist.length ? `<div class="hhead"><h2>${ja ? '最近検索された項目' : 'Recent Searches'}</h2><button data-act="clrh">${t('clear')}</button></div><div class="tl hrows">${shist.map(h => `<div class="tr" data-act="cat" data-q="${esc(h)}"><span class="hico">${ic('search')}</span><div class="ti"><b>${esc(h)}</b><small>${ja ? '検索' : 'Search'}</small></div><button class="ib" data-act="rmh" data-q="${esc(h)}" aria-label="Remove">${ic('xmark')}</button></div>`).join('')}</div>` : '') + `<h2>${t('browse')}</h2><div class="cats">${catHTML()}</div>`; return; }
   if (S.src === 'lib') {
     const ql = q.toLowerCase(), l = [...lib.values()].filter(x => !ql || (x.title + ' ' + x.artist + ' ' + x.album).toLowerCase().includes(ql));
-    res.innerHTML = l.length ? rows(l) : emptyHTML('search', q ? t('noRes') : t('noSongs')); return;
+    res.innerHTML = l.length ? rows(l, sOpts) : emptyHTML('search', q ? t('noRes') : t('noSongs')); return;
   }
   res.innerHTML = spinner;
   try {
     if (S.src === 'itunes') {
       const [songs, als] = await Promise.all([itSongs(q, 30), itAlbums(q, 12)]); if (my !== S.tok) return;
-      res.innerHTML = (als.length ? `<h2>${t('albums')}</h2><div class="hs">${als.map(albumTile).join('')}</div>` : '') + (songs.length ? `<h2>${t('songs')}</h2>${rows(songs)}` : '') || emptyHTML('search', t('noRes'));
+      res.innerHTML = (als.length ? `<h2>${t('albums')}</h2><div class="hs">${als.map(albumTile).join('')}</div>` : '') + (songs.length ? `<h2>${t('songs')}</h2>${rows(songs, sOpts)}` : '') || emptyHTML('search', t('noRes'));
     } else if (S.src === 'youtube') {
       ytEnsure(); const songs = await ytSearch(q); if (my !== S.tok) return;
-      res.innerHTML = songs.length ? rows(songs) : emptyHTML('search', t('noRes'));
+      res.innerHTML = songs.length ? rows(songs, sOpts) : emptyHTML('search', t('noRes'));
     } else if (S.src === 'archive') {
       const items = await iaSearch(q); if (my !== S.tok) return;
       res.innerHTML = items.length ? `<div class="grid">${items.map(r => tile(`https://archive.org/services/img/${encodeURIComponent(r.identifier)}`, r.title || r.identifier, [].concat(r.creator || '').join(', '), `data-act="go" data-r="iaitem:${esc(r.identifier)}"`)).join('')}</div>` : emptyHTML('search', t('noRes'));
     } else if (S.src === 'commons') {
       const songs = await wcSearch(q); if (my !== S.tok) return;
-      res.innerHTML = songs.length ? rows(songs) : emptyHTML('search', t('noRes'));
+      res.innerHTML = songs.length ? rows(songs, sOpts) : emptyHTML('search', t('noRes'));
     } else if (S.src === 'jamendo') {
       if (!jamKey()) { res.innerHTML = emptyHTML('search', ja ? 'Jamendo（CC音源をフル再生）には無料のclient_idが必要です。<br>developer.jamendo.com で取得できます。' : 'Jamendo (full CC tracks) needs a free client_id.<br>Get one at developer.jamendo.com.') + `<div class="ctr"><button class="pbtn glass" data-act="jamkey">${ja ? 'client_idを設定' : 'Set client_id'}</button></div>`; return; }
       const songs = await jamSearch(q); if (my !== S.tok) return;
-      res.innerHTML = songs.length ? rows(songs) : emptyHTML('search', t('noRes'));
+      res.innerHTML = songs.length ? rows(songs, sOpts) : emptyHTML('search', t('noRes'));
     } else {
       const songs = await auSearch(q, 30); if (my !== S.tok) return;
-      res.innerHTML = songs.length ? rows(songs) : emptyHTML('search', t('noRes'));
+      res.innerHTML = songs.length ? rows(songs, sOpts) : emptyHTML('search', t('noRes'));
     }
   } catch { if (my === S.tok) res.innerHTML = emptyHTML('search', t('err')); }
 }
@@ -1034,10 +1055,25 @@ async function vNew(el, _, tok) {
     $('#n1', el).innerHTML = `<h2>${ja ? '新作アルバム' : 'New Albums'}</h2><div class="hs">${a.map(albumTile).join('')}</div><h2>${ja ? 'ピックアップ' : 'Featured'}</h2><div class="hs">${b.map(albumTile).join('')}</div>${c.length ? `<h2>${t('trending')}</h2><div class="hs">${c.map((x, i) => tile(null, x.title, x.artist, `data-act="play" data-l="${k}" data-i="${i}"`, x)).join('')}</div>` : ''}`;
   } catch { $('#n1', el).innerHTML = emptyHTML('grid', t('err')); }
 }
-const RSTA = [['Chill', 'chill lofi', '#00c2e0', 'chill'], ['1', 'pop hits', '#ff1d2d', 'one'], ['HITS', 'top hits', '#1d5bff', 'hits'], ['COUNTRY', 'country', '#ffb400', 'country'], ['UNO', 'latin pop', '#ff2d8a', 'uno'], ['club', 'dance club', '#111', 'club']];
-const RLIVE = [[ja ? 'ポップ・ナウ' : 'Pop Now', ja ? 'いま聴きたいポップを一挙に' : 'The pop you want to hear right now', 'pop', 'linear-gradient(135deg,#ff5e62,#ff9966)'], [ja ? 'ジャズ・ラウンジ' : 'Jazz Lounge', ja ? '夜に寄り添うジャズ' : 'Late night jazz', 'jazz', 'linear-gradient(135deg,#41295a,#2f0743)'], [ja ? 'ヒップホップ・ライブ' : 'Hip-Hop Live', ja ? '最新のヒップホップ' : 'Latest in hip-hop', 'hip hop', 'linear-gradient(135deg,#0f2027,#2c5364)'], [ja ? 'アニメ・ステーション' : 'Anime Station', ja ? 'アニメソング特集' : 'Anime songs', 'anime', 'linear-gradient(135deg,#f093fb,#f5576c)']];
+const RSTA = [
+  { cls: 'rt1', q: 'pop hits', acc: '#fa2d48', html: '<span class="rt-one">1</span>' },
+  { cls: 'rthits', q: 'top hits', acc: '#00a2ff', html: '<div class="rt-hits"><span>HITS</span><span>HITS</span><span>HITS</span></div>' },
+  { cls: 'rtctry', q: 'country', acc: '#f5a623', html: '<svg class="rt-star" width="48" height="48" viewBox="0 0 24 24"><path fill="currentColor" d="m12 2.2 2.9 6.6 7.1.65-5.4 4.7 1.65 7.05-6.25-3.75-6.25 3.75 1.65-7.05-5.4-4.7 7.1-.65z"/></svg><span class="rt-country">COUNTRY</span>' },
+  { cls: 'rtuno', q: 'latin pop', acc: '#d9387a', html: '<span class="rt-uno">MÚSICA<br>UNO</span>' },
+  { cls: 'rtclub', q: 'dance club', acc: '#8e8e93', html: '<span class="rt-club">club</span>' },
+  { cls: 'rtchill', q: 'chill lofi', acc: '#198cff', html: '<span class="rt-chill">Chill</span>' },
+];
+const RLIVE = [
+  ['1', ja ? 'ライブ · 毎日放送' : 'LIVE · Daily', ja ? 'Apple Music 1：今日の新曲・トップヒット' : 'Apple Music 1: New hits & exclusives', 'pop hits', 'linear-gradient(155deg,#ff3b5c 0%,#ff7a3c 100%)'],
+  ['HITS', ja ? 'ライブ · ヒット選曲' : 'LIVE · Hits Mix', ja ? '時代を象徴する定番ポップ・ミックス' : 'Songs you know and love all day', 'top hits', 'linear-gradient(155deg,#1d5bff 0%,#35a7ff 100%)'],
+  ['CHILL', ja ? 'ライブ · チル' : 'LIVE · Chill', ja ? '夜や作業に寄り添うチル＆ローファイ' : 'Mellow lo-fi & downtempo blends', 'chill lofi', 'linear-gradient(155deg,#3b2d66 0%,#1f3b5c 100%)'],
+  ['ANIME', ja ? 'ライブ · アニソン' : 'LIVE · Anime', ja ? '話題のアニメソング＆サントラ特集' : 'Latest anime openings & soundtracks', 'anime', 'linear-gradient(155deg,#c43a9e 0%,#fa2d48 100%)'],
+];
 function vRadio(el) {
-  el.innerHTML = head(t('radio')) + `<div class="rtiles">${RSTA.map(([n, q, c, k]) => `<div class="rtile" data-act="station" data-term="${esc(q)}"><b class="rt-${k}" style="color:${c}">${esc(n)}</b><small>${ic('radio')} ${t('radio')}</small></div>`).join('')}</div><h2>${ja ? 'オンエア中' : 'On Air'}</h2><div class="hs">${RLIVE.map(([n, d, q, g]) => `<div class="rlive" style="background:${g}" data-act="station" data-term="${esc(q)}"><small>${ja ? 'ライブ' : 'LIVE'}</small><b>${esc(n)}</b><p>${esc(d)}</p></div>`).join('')}</div><h2>${ja ? 'ジャンル別ステーション' : 'Genre Stations'}</h2>` + `<div class="cats">${CATS.map(([n, q], i) => `<div class="cat" style="--h:${(i * 47 + 200) % 360}" data-act="station" data-term="${esc(q)}"><span>${n} ${ja ? 'ステーション' : 'Station'}</span>${ic('radio')}</div>`).join('')}</div>`;
+  el.innerHTML = head(t('radio'))
+    + `<div class="rtiles">${RSTA.map(s => `<div class="rtile ${s.cls}" data-act="station" data-term="${esc(s.q)}"><div class="rtile-mark">${s.html}</div><small>${ic('note1')}Music <span class="rt-sub-acc" style="color:${s.acc}">radio</span></small></div>`).join('')}</div>`
+    + `<h2>${ja ? 'オンエア中' : 'On Air'}</h2><div class="hs">${RLIVE.map(([art, badge, desc, q, g]) => `<div class="rlive" style="background:${g}" data-act="station" data-term="${esc(q)}"><div class="rlive-top"><span class="rlive-badge"><i></i>${esc(badge)}</span><div class="rlive-art">${esc(art)}</div></div><div class="rlive-bot"><b>${esc(art === '1' ? 'Apple Music 1' : art === 'HITS' ? 'Apple Music Hits' : art === 'CHILL' ? 'Apple Music Chill' : 'Anime Radio')}</b><p>${esc(desc)}</p></div></div>`).join('')}</div>`
+    + `<h2>${ja ? 'ジャンル別ステーション' : 'Genre Stations'}</h2><div class="cats">${CATS.map(([n, q], i) => `<div class="cat" style="--h:${(i * 47 + 200) % 360}" data-act="station" data-term="${esc(q)}"><span>${n} ${ja ? 'ステーション' : 'Station'}</span>${ic('radio')}</div>`).join('')}</div>`;
 }
 async function station(term) {
   if (term === '__mix') {
@@ -1296,7 +1332,8 @@ function openLens(pid, x) {
   cloneEl = real.cloneNode(true); cloneEl.removeAttribute('style'); cloneEl.classList.add('lensc'); cloneEl.style.width = real.offsetWidth + 'px';
   const lv = $('.lensv', lens); lv.prepend(cloneEl);
   if (glassOn()) {
-    const opts = { hidden: false, refraction: 16 * ST.refr, bezel: .72, curvature: 3.5, ior: 1.5, chroma: .14, specular: .78, specularWidth: 2, saturate: 1.35 };
+    const wk = engine === 'webkit';
+    const opts = { hidden: false, refraction: 16 * ST.refr, bezel: .72, curvature: 3.5, ior: 1.5, chroma: wk ? 0 : .14, blur: 0, saturate: wk ? 1 : 1.35, brightness: 1, specular: .78, specularWidth: 2 };
     if (!topGlass) topGlass = createGlass(lv, { fit: true, ...opts });
     else topGlass.update(opts);
   } else if (topGlass) topGlass.update({ hidden: true });
@@ -1373,15 +1410,20 @@ function applyAppearance(mode) {
     }
   }
   const dk = mode === 'dark' || (mode === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
-  document.documentElement.style.colorScheme = mode === 'auto' ? '' : mode;
+  const bg = dk ? '#000000' : '#ffffff';
+  document.documentElement.style.colorScheme = dk ? 'dark' : 'light';
+  document.documentElement.style.backgroundColor = bg;
+  if (document.body) document.body.style.backgroundColor = bg;
   document.documentElement.classList.toggle('lt', !dk);
   document.documentElement.classList.toggle('dk', dk);
-  $$('meta[name="theme-color"]').forEach(m => m.setAttribute('content', dk ? '#000000' : '#ffffff'));
+  $('#theme-color')?.setAttribute('content', np.classList.contains('open') ? '#10131c' : bg);
 }
 function applySettings(rebuild) {
   const root = document.documentElement.style;
   root.setProperty('--acc', ST.acc);
+  root.setProperty('--rfstr', String(ST.refr));
   root.setProperty('--rfblur', ST.blur + 'px');
+  root.setProperty('--rfbezelblur', (ST.blur * .45).toFixed(2) + 'px');
   root.setProperty('--rfto', ST.lg * 2);
   document.body.classList.toggle('lg-tinted', ST.blur > 2.5);
   applyAppearance(ST.ap);
@@ -1681,7 +1723,6 @@ function lyBuild() {
   if (!p._ly) { p._ly = 1; ['touchstart', 'wheel', 'pointerdown'].forEach(ev => p.addEventListener(ev, () => { lyUser = Date.now(); }, { passive: true })); }
 }
 const lyOff = tr => tr ? +((LS.get('lyoff', {}))[tr.id] || 0) : 0;
-function lyoffShow(tr) { const v = lyOff(tr), el = $('#lyoffv'); if (el) el.textContent = (v > 0 ? '+' : '') + v.toFixed(1) + 's'; }
 function lyricSync(force) {
   if (!lyLines || !np.classList.contains('mode-lyrics')) return;
   const dots = $$('.lyl.lyd.on', np);
@@ -1730,6 +1771,31 @@ function xfTick() {
 }
 const RATES = [.75, 1, 1.25, 1.5, 2];
 const speedItem = () => ({ label: (ja ? '再生速度: ' : 'Speed: ') + au.playbackRate + '×', icon: 'clock', sub: RATES.map(r => ({ label: r + '×' + (au.playbackRate === r ? ' ✓' : ''), icon: 'play', act: () => { au.defaultPlaybackRate = r; au.playbackRate = r; au.preservesPitch = true; toast((ja ? '再生速度 ' : 'Speed ') + r + '×'); } })) });
+const fmtLyOff = v => (v > 0 ? '+' : '') + v.toFixed(1) + 's';
+function adjLyOff(tr, delta, reset = false) {
+  if (!tr) return;
+  const o = LS.get('lyoff', {});
+  const v = reset ? 0 : Math.round((lyOff(tr) + delta) * 10) / 10;
+  if (v) o[tr.id] = v; else delete o[tr.id];
+  LS.set('lyoff', o);
+  lyricSync(true);
+  toast((ja ? '歌詞タイミング: ' : 'Lyrics timing: ') + fmtLyOff(v));
+}
+const lyricOffsetItem = tr => ({
+  label: ja ? '歌詞のタイミング補正' : 'Lyrics Timing',
+  note: fmtLyOff(lyOff(tr)),
+  icon: 'clock',
+  sub: [
+    { label: '−1.0s', icon: 'clock', act: () => adjLyOff(tr, -1.0) },
+    { label: '−0.5s', icon: 'clock', act: () => adjLyOff(tr, -0.5) },
+    { label: '−0.2s', icon: 'clock', act: () => adjLyOff(tr, -0.2) },
+    { label: '+0.2s', icon: 'clock', act: () => adjLyOff(tr, 0.2) },
+    { label: '+0.5s', icon: 'clock', act: () => adjLyOff(tr, 0.5) },
+    { label: '+1.0s', icon: 'clock', act: () => adjLyOff(tr, 1.0) },
+    '-',
+    { label: ja ? 'リセット (0.0s)' : 'Reset (0.0s)', icon: 'xmark', act: () => adjLyOff(tr, 0, true) },
+  ],
+});
 let sleepT = 0;
 function fadePause() { const v = au.volume; let i = 0; const iv = setInterval(() => { i++; au.volume = Math.max(0, v * (1 - i / 30)); if (i >= 30) { clearInterval(iv); S.sleepMode = 0; wantPlay = false; au.pause(); au.volume = v; } }, 100); }
 function setSleep(sec) { clearTimeout(sleepT); S.sleepEnd = false; if (!sec) return toast(ja ? 'スリープタイマー オフ' : 'Sleep timer off'); toast((ja ? 'スリープタイマー ' : 'Sleep timer ') + Math.round(sec / 60) + (ja ? '分' : ' min')); sleepT = setTimeout(fadePause, sec * 1000); }
@@ -1759,15 +1825,15 @@ function glassOpticsFor(r) {
   return {
     hidden: !on,
     radius,
-    refraction: Math.round((r.capsule ? 18 : 14) * ST.refr),
-    bezel: r.capsule ? .48 : .35,
+    refraction: Math.round((r.capsule ? 22 : 16) * ST.refr),
+    bezel: r.capsule ? .52 : .38,
     curvature: 4,
     ior: 1.5,
     chroma: engine === 'blink' ? 0 : .12,
-    blur: Math.max(0, ST.blur * 1.4),
-    saturate: 1.38,
-    brightness: 1.03,
-    specular: .52,
+    blur: Math.max(0, ST.blur * .9),
+    saturate: 1.65,
+    brightness: 1.05,
+    specular: .65,
     specularWidth: 2,
   };
 }
@@ -1815,9 +1881,18 @@ function rfAttach(el, capsule = true, cloneOnly = false) {
     RF.push(rec);
     return;
   }
+  if (isIOS) {
+    const rfm = document.createElement('div');
+    rfm.className = 'rfm'; rfm.innerHTML = '<div class="rf-warp"><div class="rfc"></div></div>';
+    const ca = document.createElement('span');
+    ca.className = 'rfm-ca'; ca.setAttribute('aria-hidden', 'true');
+    el.classList.add('rf', 'rf-wk'); el.prepend(rfm); el.append(ca);
+    RF.push({ el, capsule, rfm, rfc: rfm.firstChild.firstChild, ca, glass: null });
+    return;
+  }
   const rfm = document.createElement('div');
   rfm.className = 'rfm'; rfm.innerHTML = '<div class="rfc"></div>';
-  el.classList.add('rf'); el.prepend(rfm);
+  el.classList.add('rf', 'rf-svg'); el.prepend(rfm);
   const rec = { el, capsule, rfm, rfc: rfm.firstChild, glass: null };
   rec.glass = createGlass(rfm, { fit: true, ...glassOpticsFor(rec) });
   RF.push(rec);
