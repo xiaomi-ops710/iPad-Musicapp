@@ -1,4 +1,4 @@
-# Music (iPad PWA / Android APK)
+# Music (Web / Android APK)
 
 Apple Music / iOS 26 風「Liquid Glass」デザインのミュージックアプリ。  
 iPad・PC・スマホ向けのビルド不要な Web アプリ（PWA）として動作するほか、Capacitor + Kotlin + AndroidX Media3 による Android ネイティブアプリ（APK）にも対応しています。
