@@ -1,5 +1,6 @@
-'use strict';
-const APP_VERSION = 'v50'; // 更新するたびに上げる(sw.js の CACHE と揃える)
+import { createGlass, engine } from './lib/components.js';
+
+const APP_VERSION = 'v51'; // 更新するたびに上げる(sw.js の CACHE と揃える)
 /* ============ ユーティリティ ============ */
 const DLOG = [];
 const dlog = (lv, ...a) => {
@@ -52,14 +53,18 @@ const fmt = s => { s = Math.max(0, Math.round(s || 0)); return Math.floor(s / 60
 const uid = p => p + Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-3);
 const LS = { get: (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); return v ?? d; } catch { return d; } }, set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} } };
 const shuf = a => { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.random() * (i + 1) | 0; [a[i], a[j]] = [a[j], a[i]]; } return a; };
-const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 /* ============ 状態 ============ */
-const S = { mode: LS.get('mode', 'sidebar'), tab: 'home', route: 'home', stack: [], lists: {}, src: LS.get('src', 'youtube'), on: LS.get('src', 'youtube') === 'lib' ? 'youtube' : LS.get('src', 'youtube'), q: '', sb: innerWidth > 1000, col: LS.get('col', {}), edit: false, tok: 0, lk: 0 };
+const S = {
+  mode: LS.get('mode', 'sidebar'), tab: 'home', route: 'home', stack: [], lists: {},
+  src: LS.get('src', 'youtube'), on: LS.get('src', 'youtube') === 'lib' ? 'youtube' : LS.get('src', 'youtube'),
+  q: '', sb: innerWidth > 1000, col: LS.get('col', {}), edit: false, tok: 0, lk: 0, sleepMode: 0,
+};
 let playlists = LS.get('pl', []);
 let favs = new Set(LS.get('fav', []));
 let recent = LS.get('recent', []);
-let cnt = LS.get('cnt', {}); let shist = LS.get('shist', []);
+let cnt = LS.get('cnt', {});
+let shist = LS.get('shist', []);
 const topTracks = n => Object.entries(cnt).sort((a, b) => b[1] - a[1]).map(([id]) => { const m = recent.find(r => r.id === id); return m ? unslim(m) : lib.get(id); }).filter(Boolean).slice(0, n);
 let pins = LS.get('pins', []);
 let uname = LS.get('name', '');
@@ -90,10 +95,10 @@ const cov = (tr, cls = '') => {
 const slim = tr => tr.blob ? { id: tr.id, local: 1 } : { id: tr.id, title: tr.title, artist: tr.artist, album: tr.album, art: typeof tr.art === 'string' ? tr.art : null, url: tr.url, src: tr.src, dur: tr.dur, cid: tr.cid, yt: tr.yt };
 const unslim = m => m.local ? lib.get(m.id) : m;
 const fromIt = r => ({ id: 'it' + r.trackId, title: r.trackName, artist: r.artistName, album: r.collectionName || '', dur: 0, url: r.previewUrl, art: (r.artworkUrl100 || '').replace('100x100', '600x600') || null, src: 'itunes', cid: r.collectionId });
-/* --- YouTube (公開のPiped / Invidiousインスタンス経由で検索・音声ストリーム取得。インスタンスは落ちることがあるため複数を並行して試す) --- */
+
+/* --- YouTube (Piped / Invidious) --- */
 const PIPED = ['https://pipedapi.kavin.rocks', 'https://pipedapi.adminforge.de', 'https://api.piped.private.coffee', 'https://pipedapi.leptons.xyz', 'https://pipedapi.nosebs.ru'];
 const INV = ['https://yewtu.be', 'https://inv.nadeko.net', 'https://invidious.nerdvpn.de', 'https://invidious.privacyredirect.com'];
-/* 公開インスタンスは入れ替わりが早いため、各インスタンス一覧サービスから現在稼働中のものを取得(1時間キャッシュ)。取得できなければ上の既定リストを使う */
 let ytInst = null;
 async function ytInstances() {
   if (ytInst) return ytInst;
@@ -108,7 +113,7 @@ async function ytInstances() {
   return ytInst;
 }
 const anyOf = (urls, parse) => Promise.any(urls.map(async u => { try { const r = await fetch(u, { signal: AbortSignal.timeout(8000) }); if (!r.ok) throw new Error('HTTP ' + r.status); const v = parse(await r.json(), u); dlog('NET', 'OK', u); return v; } catch (e) { dlog('ERR', 'NET', u.split('?')[0], e.message || e); throw e; } }));
-const ytTrack = (id, title, artist, dur, art) => ({ id: 'yt' + id, yt: id, title, artist: (artist || 'YouTube').replace(/ - Topic$/, ''), album: 'YouTube', dur: dur || 0, url: null, art: `https://i.ytimg.com/vi/${id}/mqdefault.jpg`, src: 'youtube' });
+const ytTrack = (id, title, artist, dur) => ({ id: 'yt' + id, yt: id, title, artist: (artist || 'YouTube').replace(/ - Topic$/, ''), album: 'YouTube', dur: dur || 0, url: null, art: `https://i.ytimg.com/vi/${id}/mqdefault.jpg`, src: 'youtube' });
 const ytKey = () => (LS.get('ytkey', '') || '').trim();
 const isoDur = s => { const m = /PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/.exec(s || ''); return m ? (+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0) : 0; };
 async function ytApiSearch(q, key) {
@@ -122,13 +127,13 @@ async function ytApiSearch(q, key) {
 }
 async function ytSearch(q) {
   const key = ytKey();
-  if (key) { try { return await ytApiSearch(q, key); } catch (e) { toast(ja ? 'YouTube APIで検索できなかったため、公開サーバーで検索します' : 'YouTube API failed; using public servers', 3000); } }
+  if (key) { try { return await ytApiSearch(q, key); } catch { toast(ja ? 'YouTube APIで検索できなかったため、公開サーバーで検索します' : 'YouTube API failed; using public servers', 3000); } }
   const I = await ytInstances();
   const enc = encodeURIComponent(q);
-  const run = async f => anyOf(I.piped.map(b => `${b}/search?q=${enc}&filter=${f}`), j => { const l = (j.items || []).filter(i => i.url && /watch\?v=/.test(i.url)); if (!l.length) throw 0; return l.map(i => ytTrack(i.url.split('v=')[1].split('&')[0], i.title, i.uploaderName, i.duration, i.thumbnail)); });
+  const run = async f => anyOf(I.piped.map(b => `${b}/search?q=${enc}&filter=${f}`), j => { const l = (j.items || []).filter(i => i.url && /watch\?v=/.test(i.url)); if (!l.length) throw 0; return l.map(i => ytTrack(i.url.split('v=')[1].split('&')[0], i.title, i.uploaderName, i.duration)); });
   try { return await run('music_songs'); } catch {}
   try { return await run('videos'); } catch {}
-  return anyOf(I.inv.map(b => `${b}/api/v1/search?q=${enc}&type=video`), j => { if (!j.length) throw 0; return j.map(v => ytTrack(v.videoId, v.title, v.author, v.lengthSeconds, v.videoThumbnails && v.videoThumbnails[0] && v.videoThumbnails[0].url)); });
+  return anyOf(I.inv.map(b => `${b}/api/v1/search?q=${enc}&type=video`), j => { if (!j.length) throw 0; return j.map(v => ytTrack(v.videoId, v.title, v.author, v.lengthSeconds)); });
 }
 const ytCache = {};
 async function ytStream(id, invOnly) {
@@ -142,8 +147,7 @@ async function ytStream(id, invOnly) {
       if (j.proxyUrl) { const p = new URL(j.proxyUrl); x.searchParams.set('host', x.hostname); x.protocol = p.protocol; x.hostname = p.hostname; x.port = p.port; }
       return x.href;
     });
-  }
-  catch { u = await anyOf(I.inv.map(b => `${b}/api/v1/videos/${id}?local=true`), (j, base) => { const a = (j.adaptiveFormats || []).filter(f => /audio\/mp4/.test(f.type || '')).sort((x, y) => (+y.bitrate) - (+x.bitrate))[0]; if (!a) throw 0; return a.url.startsWith('http') ? a.url : base + a.url; }); }
+  } catch { u = await anyOf(I.inv.map(b => `${b}/api/v1/videos/${id}?local=true`), (j, base) => { const a = (j.adaptiveFormats || []).filter(f => /audio\/mp4/.test(f.type || '')).sort((x, y) => (+y.bitrate) - (+x.bitrate))[0]; if (!a) throw 0; return a.url.startsWith('http') ? a.url : base + a.url; }); }
   return ytCache[id] = u;
 }
 const AUD = 'https://api.audius.co/v1';
@@ -185,7 +189,6 @@ async function auFetch(path) {
 async function getJSON(url) { try { const r = await fetch(url); if (!r.ok) throw 0; return await r.json(); } catch { return jsonp(url); } }
 const strip = h => String(h || '').replace(/<[^>]*>/g, '').trim();
 const parseLen = s => { if (!s) return 0; s = String(s); return s.includes(':') ? s.split(':').map(Number).reduce((a, x) => a * 60 + x, 0) : (+s || 0); };
-/* Internet Archive: 全曲フル(mp3)、キー不要 */
 const iaSearch = async q => (await getJSON(`https://archive.org/advancedsearch.php?q=${encodeURIComponent('(' + q + ') AND mediatype:audio')}&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=creator&sort%5B%5D=downloads+desc&rows=30&output=json`)).response.docs;
 async function iaItem(id) {
   const m = await getJSON(`https://archive.org/metadata/${encodeURIComponent(id)}`), md = m.metadata || {};
@@ -199,7 +202,6 @@ async function iaItem(id) {
   out.sort((a, b) => a._n.localeCompare(b._n, undefined, { numeric: true }));
   return { md, tracks: out };
 }
-/* Wikimedia Commons: パブリックドメイン/CC音源(フル)、キー不要 */
 async function wcSearch(q) {
   const d = await getJSON(`https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent('filetype:audio ' + q)}&gsrnamespace=6&gsrlimit=30&prop=imageinfo&iiprop=url%7Cmime%7Cextmetadata&iiextmetadatafilter=Artist%7CObjectName&format=json&origin=*`);
   const pages = Object.values((d.query && d.query.pages) || {}).sort((a, b) => a.index - b.index);
@@ -208,9 +210,8 @@ async function wcSearch(q) {
     const em = ii.extmetadata || {};
     return { id: 'wc' + p.pageid, title: strip(em.ObjectName && em.ObjectName.value) || p.title.replace(/^File:/, '').replace(/\.[^.]+$/, ''), artist: strip(em.Artist && em.Artist.value) || 'Wikimedia Commons', album: 'Wikimedia Commons', dur: 0, url: ii.url, art: null, src: 'commons', _ok: /mpeg|mp4|mp3|wav/.test(ii.mime) };
   }).filter(Boolean);
-  return list.filter(x => x._ok).concat(list.filter(x => !x._ok)); // iPadで再生しやすい形式を先頭に
+  return list.filter(x => x._ok).concat(list.filter(x => !x._ok));
 }
-/* Jamendo: CC音源フル再生(無料のclient_idが必要) */
 const jamKey = () => LS.get('jamendo', '');
 async function jamSearch(q) {
   const d = await getJSON(`https://api.jamendo.com/v3.0/tracks/?client_id=${encodeURIComponent(jamKey())}&format=json&limit=30&audioformat=mp32&imagesize=400&search=${encodeURIComponent(q)}`);
@@ -220,7 +221,7 @@ async function jamSearch(q) {
 const auSearch = async (q, n = 25) => (await auFetch(`/tracks/search?query=${encodeURIComponent(q)}&limit=${n}`)).map(fromAu);
 const auTrending = async n => (await auFetch(`/tracks/trending?limit=${n}`)).map(fromAu);
 
-/* ============ ID3 (アップロード曲のタグ読み取り) ============ */
+/* ============ ID3 ============ */
 function decText(b) {
   if (!b.length) return '';
   const enc = b[0], body = b.subarray(1);
@@ -248,7 +249,7 @@ async function readTags(file) {
       else if (id === 'APIC') {
         const enc = body[0]; let i = 1, mime = '';
         while (i < body.length && body[i] !== 0) mime += String.fromCharCode(body[i++]);
-        i += 2; // null + picture type
+        i += 2;
         if (enc === 1 || enc === 2) { while (i + 1 < body.length && !(body[i] === 0 && body[i + 1] === 0)) i += 2; i += 2; }
         else { while (i < body.length && body[i] !== 0) i++; i++; }
         if (i < body.length) out.art = new Blob([body.slice(i)], { type: /^image\//.test(mime) ? mime : 'image/jpeg' });
@@ -295,10 +296,14 @@ function load() {
   cnt[tr.id] = (cnt[tr.id] || 0) + 1; LS.set('cnt', cnt);
   sess(tr); ui();
 }
-function toggle() { if (!cur()) return; au.paused ? au.play().catch(() => {}) : (au._userPaused = true, au.pause()); }
+function toggle() {
+  if (!cur()) return;
+  if (!YTB.on && !au.getAttribute('src')) { load(); return; }
+  au.paused ? au.play().catch(() => {}) : (au._userPaused = true, au.pause());
+}
 function next(auto) {
   if (!P.q.length) return;
-  if (auto && P.repeat === 2) { au.currentTime = 0; au.play(); return; }
+  if (auto && P.repeat === 2) { au.currentTime = 0; au.play().catch(() => {}); return; }
   if (P.shuffle && P.q.length > 1) { P.hist.push(P.i); let j; do j = Math.random() * P.q.length | 0; while (j === P.i); P.i = j; }
   else if (P.i + 1 < P.q.length) { P.hist.push(P.i); P.i++; }
   else if (P.repeat === 1) { P.hist.push(P.i); P.i = 0; }
@@ -315,22 +320,23 @@ const msState = s => { try { navigator.mediaSession.playbackState = s; } catch {
 au.addEventListener('play', () => { wantPlay = true; au._userPaused = false; msState('playing'); document.body.classList.add('playing'); ui(); });
 au.addEventListener('pause', () => { msState('paused'); document.body.classList.remove('playing'); ui(); });
 au.addEventListener('timeupdate', () => { try { if (isFinite(au.duration) && navigator.mediaSession.setPositionState) navigator.mediaSession.setPositionState({ duration: au.duration, playbackRate: au.playbackRate || 1, position: Math.min(au.currentTime, au.duration) }); } catch {} });
-/* バックグラウンド: 画面を離れた/ロックで止まった場合は復帰時に再開 */
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && wantPlay && au.paused && au.src && !au.ended && !au._userPaused) au.play().catch(() => {}); });
 addEventListener('pageshow', () => { if (wantPlay && au.paused && !au._userPaused) au.play().catch(() => {}); });
-au.addEventListener('ended', () => { if (S.sleepEnd) { S.sleepEnd = false; wantPlay = false; au.pause(); ui(); return; } next(true); });
+au.addEventListener('ended', () => { if (S.sleepEnd) { S.sleepEnd = false; S.sleepMode = 0; wantPlay = false; au.pause(); ui(); return; } next(true); });
 au.addEventListener('timeupdate', tick);
 au.addEventListener('loadedmetadata', () => { const tr = cur(); if (tr && isFinite(au.duration) && !tr.dur) tr.dur = au.duration; tick(); });
 au.addEventListener('error', () => {
   const c = cur(); dlog('ERR', 'audio error', au.error ? 'code=' + au.error.code + ' ' + (au.error.message || '') : '', c ? c.title : '', (au.getAttribute('src') || '').slice(0, 90));
   if (c && c.src === 'youtube' && !c.blob && !c._retry && au.getAttribute('src')) { c._retry = 1; delete ytCache[c.yt]; toast(ja ? '別のサーバーで再試行中…' : 'Retrying with another server…', 5000); ytStream(c.yt, true).then(u => { if (cur() === c) { au.src = u; au.play().catch(() => {}); } }).catch(() => toast(ja ? 'この動画は再生できません' : 'Cannot play this video', 3500)); return; }
-  if (cur()) { toast(t('unsupported')); setTimeout(() => P.i + 1 < P.q.length && next(), 800); } });
-/* --- YouTube IFrame Player API をバックエンドにして、既存の <audio> インターフェースを差し替える --- */
+  if (cur()) { toast(t('unsupported')); setTimeout(() => P.i + 1 < P.q.length && next(), 800); }
+});
+
+/* --- YouTube IFrame Player API --- */
 const YTB = { on: false, p: null, ready: false, pending: null, st: -1, t: 0, d: 0, rate: 1, vol: 1, iv: 0, loading: false };
 const ytEv = n => au.dispatchEvent(new Event(n));
 function ytEnsure() {
   if (YTB.p || YTB.loading) return; YTB.loading = true; dlog('YT', 'init player; origin=' + location.origin + ' proto=' + location.protocol);
-  let box = $('#ytp'); if (!box) { box = document.createElement('div'); box.id = 'ytp'; box.innerHTML = `<div class="ytbar"><span id="ytmsg"></span><button id="ytx" aria-label="Close">${ic('xmark')}</button></div><div class="ytf"><div id="ytpl"></div></div>`; document.body.appendChild(box); $('#ytx').onclick = () => { YTB.manual = 1; ytReveal(false); }; }
+  let box = $('#ytp'); if (!box) { box = document.createElement('div'); box.id = 'ytp'; if (YTB.on) box.classList.add('on'); box.innerHTML = `<div class="ytbar"><span id="ytmsg"></span><button id="ytx" aria-label="Close">${ic('xmark')}</button></div><div class="ytf"><div id="ytpl"></div></div>`; document.body.appendChild(box); $('#ytx').onclick = () => { YTB.manual = 1; ytReveal(false); }; }
   const make = () => { YTB.p = new window.YT.Player('ytpl', { host: 'https://www.youtube-nocookie.com', width: '100%', height: '100%', playerVars: { playsinline: 1, controls: 1, fs: 0, rel: 0, modestbranding: 1, origin: location.protocol.startsWith('http') ? location.origin : undefined }, events: {
     onReady: () => { dlog('YT', 'player ready'); YTB.ready = true; try { $('#ytmsg').dataset.r = 1; } catch {} if (YTB.pending) { const id = YTB.pending; YTB.pending = null; YTB.p.loadVideoById(id); } },
     onStateChange: e => { dlog('YT', 'state', e.data, ({ '-1': 'unstarted', 0: 'ended', 1: 'playing', 2: 'paused', 3: 'buffering', 5: 'cued' })[e.data]); ytState(e.data); },
@@ -352,7 +358,7 @@ function ytState(s) {
   else if (s === 0) { ytEv('pause'); ytEv('ended'); }
 }
 function ytOn() {
-  if (YTB.on) return; YTB.on = true;
+  if (YTB.on) return; YTB.on = true; $('#ytp')?.classList.add('on');
   const d = (k, desc) => Object.defineProperty(au, k, { configurable: true, ...desc });
   d('paused', { get: () => !(YTB.st === 1 || YTB.st === 3) });
   d('currentTime', { get: () => YTB.t, set: v => { try { YTB.p && YTB.p.seekTo(+v, true); YTB.t = +v; } catch {} } });
@@ -369,11 +375,12 @@ function ytOn() {
       if (YTB.adN === 1) { dlog('YT', 'ad detected', vd.video_id); try { YTB.p.mute(); } catch {} }
       if (YTB.adN === 5 && !c._adTry) { c._adTry = 1; ytStream(c.yt).then(() => { if (cur() === c && YTB.on) { toast(ja ? '広告を検知したため、広告なしの音声で再生します' : 'Ad detected; switching to ad-free audio', 3000); c._noembed = 1; ytOff(); load(); } }).catch(() => { if (cur() === c) ytReveal(true, ja ? '広告です。「スキップ」が出たらタップしてください' : 'Ad playing. Tap Skip when it appears.'); }); }
     } else if (YTB.adN) { YTB.adN = 0; try { if (!YTB.muted) { YTB.p.unMute(); YTB.p.setVolume(YTB.vol * 100); } } catch {} }
-    if (ad && YTB.shown) { /* 広告中は表示を維持 */ }
+    if (ad && YTB.shown) {}
     else if (!ad && YTB.shown && YTB.st === 1 && !YTB.manual) { YTB.okN = (YTB.okN || 0) + 1; if (YTB.okN > 6) { ytReveal(false); YTB.okN = 0; } } } catch {} }, 250);
 }
 function ytOff() {
   if (!YTB.on) return; YTB.on = false; clearInterval(YTB.iv);
+  $('#ytp')?.classList.remove('on', 'show');
   try { YTB.p && YTB.p.stopVideo(); } catch {}
   ['paused', 'currentTime', 'duration', 'playbackRate', 'volume', 'play', 'pause'].forEach(k => { try { delete au[k]; } catch {} });
   YTB.st = -1; YTB.t = 0; YTB.d = 0; ytReveal(false);
@@ -384,7 +391,6 @@ function ytPlay(tr) {
   else YTB.pending = tr.yt;
   ytEv('timeupdate');
   setTimeout(() => { if (cur() === tr && YTB.on && (YTB.st === -1 || YTB.st === 5) && !YTB.manual) { tr._noembed = 1; ytReveal(false); toast(ja ? '埋め込みプレーヤーが応答しないため別の方法で再生します' : 'Embedded player not responding; trying another way', 3500); ytOff(); load(); } }, 14000);
-  // 自動再生が止められた場合: ミュートで開始 → 再生が始まったら音を戻す(プレーヤーは出さない)
   setTimeout(() => { if (cur() === tr && YTB.on && YTB.ready && YTB.st !== 1 && YTB.st !== 3 && !YTB.manual) { dlog('YT', 'muted autoplay attempt'); try { YTB.p.mute(); YTB.p.playVideo(); YTB.muted = 1; } catch {} } }, 1200);
   setTimeout(() => { if (cur() === tr && YTB.on && YTB.st !== 1 && YTB.st !== 3 && !YTB.manual) ytReveal(true, ja ? '▶ をタップして再生を開始してください' : 'Tap ▶ to start playback'); }, 4500);
 }
@@ -403,26 +409,26 @@ function sess(tr) {
 /* ============ ミニプレイヤー / Now Playing ============ */
 const mini = $('#mini'), np = $('#np');
 mini.innerHTML = `
-  <button class="ib hide-s" data-m="shuffle" aria-label="shuffle">${ic('shuffle')}</button>
-  <button class="ib" data-m="prev">${ic('back')}</button>
-  <button class="ib big" data-m="toggle"></button>
-  <button class="ib" data-m="next">${ic('fwd')}</button>
-  <button class="ib hide-s" data-m="repeat"></button>
+  <button class="ib hide-s" data-m="shuffle" aria-label="Shuffle">${ic('shuffle')}</button>
+  <button class="ib" data-m="prev" aria-label="Previous">${ic('back')}</button>
+  <button class="ib big" data-m="toggle" aria-label="Play"></button>
+  <button class="ib" data-m="next" aria-label="Next">${ic('fwd')}</button>
+  <button class="ib hide-s" data-m="repeat" aria-label="Repeat"></button>
   <div class="mi" data-m="open"></div>
-  <button class="ib hide-s" data-m="more">${ic('ellipsis')}</button>
-  <button class="ib hide-s" data-m="lyrics">${ic('quote')}</button>
-  <button class="ib" data-m="queue">${ic('list')}</button>
+  <button class="ib hide-s" data-m="more" aria-label="More">${ic('ellipsis')}</button>
+  <button class="ib hide-s" data-m="lyrics" aria-label="Lyrics">${ic('qbub')}</button>
+  <button class="ib" data-m="queue" aria-label="Queue">${ic('list')}</button>
   <div class="prog"><i></i></div>`;
 np.innerHTML = `
   <div class="npbg"></div><div class="npgrab" data-n="close"></div>
   <div class="npbody"><div class="npstage"><div class="npart"></div><div class="nppanel"></div></div>
-  <div class="npctl"><div class="npmodes"><button data-n="shuffle">${ic('shuffle')}</button><button data-n="repeat"></button><button data-n="auto">${ic('infinity')}</button><button data-n="xf">${ic('xfade')}</button></div>
+  <div class="npctl"><div class="npmodes"><button data-n="shuffle" aria-label="Shuffle">${ic('shuffle')}</button><button data-n="repeat" aria-label="Repeat"></button><button data-n="auto" aria-label="Autoplay">${ic('infinity')}</button><button data-n="xf" aria-label="Crossfade">${ic('xfade')}</button></div>
     <div class="nptitle"><div><b id="npt"></b><small id="npa" data-n="artist" style="cursor:pointer"></small></div>
-      <button class="ib glass fav" data-n="fav">${ic('star')}</button><button class="ib glass" data-n="more">${ic('ellipsis')}</button></div>
+      <button class="ib fav" data-n="fav" aria-label="Favorite">${ic('star')}</button><button class="ib" data-n="more" aria-label="More">${ic('ellipsis')}</button></div>
     <input type="range" id="seek" min="0" max="1000" value="0" style="margin-top:14px">
     <div class="times"><span id="tc">0:00</span><span id="npfmt"></span><span id="tr">-0:00</span></div>
-    <div class="npbtns"><button class="ib sm" data-n="shuffle">${ic('shuffle')}</button><button class="ib" data-n="prev">${ic('back')}</button>
-      <button class="ib big" data-n="toggle"></button><button class="ib" data-n="next">${ic('fwd')}</button><button class="ib sm" data-n="repeat"></button></div>
+    <div class="npbtns"><button class="ib sm" data-n="shuffle" aria-label="Shuffle">${ic('shuffle')}</button><button class="ib" data-n="prev" aria-label="Previous">${ic('back')}</button>
+      <button class="ib big" data-n="toggle" aria-label="Play"></button><button class="ib" data-n="next" aria-label="Next">${ic('fwd')}</button><button class="ib sm" data-n="repeat" aria-label="Repeat"></button></div>
     <div class="vol">${ic('spk')}<input type="range" id="vol" min="0" max="1" step="0.01" value="1">${ic('spkw')}</div>
     <div class="npfoot"><button data-n="route" aria-label="AirPlay" class="rt"><i class="rti">${ic('airaudio')}</i><small id="npdev"></small></button><span class="fr2"><button data-n="lyrics" aria-label="Lyrics">${ic('qbub')}</button><button data-n="queue" aria-label="Queue">${ic('list')}</button></span></div>
   </div></div>`;
@@ -463,16 +469,22 @@ function restoreResume() {
   au.src = audioUrl(tr); au.addEventListener('loadedmetadata', () => { try { au.currentTime = r.t || 0; } catch {} }, { once: true });
   sess(tr); ui();
 }
-// キーボード操作は下部(v35)のハンドラに一本化(重複すると矢印キーで複数回の操作が走るため)
-if ('webkitCurrentPlaybackTargetIsWireless' in au) au.addEventListener('webkitcurrentplaybacktargetiswirelesschanged', () => { const s = $('[data-n=route] small', np); if (s) s.textContent = au.webkitCurrentPlaybackTargetIsWireless ? 'AirPlay' : (ja ? 'このデバイス' : 'This Device'); });
 function ui() {
   const tr = cur(), playing = !au.paused && !!tr;
   const pi = ic(playing ? 'pause' : 'play');
   $('[data-m=toggle]', mini).innerHTML = pi; $('[data-n=toggle]', np).innerHTML = pi;
   const rp = ic(P.repeat === 2 ? 'repeat1' : 'repeat');
-  $('[data-m=repeat]', mini).innerHTML = rp; $('[data-n=repeat]', np).innerHTML = rp;
-  $$('.npmodes [data-n=repeat]', np).forEach(b => b.innerHTML = rp); $$('.npmodes [data-n=shuffle]', np).forEach(b => b.classList.toggle('on', P.shuffle)); $$('.npmodes [data-n=repeat]', np).forEach(b => b.classList.toggle('on', P.repeat > 0)); $('.npmodes [data-n=auto]', np).classList.toggle('on', !!P.auto); $('.npmodes [data-n=xf]', np).classList.toggle('on', !!P.xf); devUI();
-  [['shuffle', P.shuffle], ['repeat', P.repeat > 0]].forEach(([k, on]) => { $(`[data-m=${k}]`, mini).classList.toggle('on', on); $(`[data-n=${k}]`, np).classList.toggle('on', on); $(`[data-m=${k}]`, mini).classList.toggle('dim', !on); });
+  $('[data-m=repeat]', mini).innerHTML = rp;
+  $$('[data-n=repeat]', np).forEach(b => b.innerHTML = rp);
+  $$('[data-n=shuffle]', np).forEach(b => b.classList.toggle('on', P.shuffle));
+  $$('[data-n=repeat]', np).forEach(b => b.classList.toggle('on', P.repeat > 0));
+  $('.npmodes [data-n=auto]', np).classList.toggle('on', !!P.auto);
+  $('.npmodes [data-n=xf]', np).classList.toggle('on', !!P.xf);
+  devUI();
+  [['shuffle', P.shuffle], ['repeat', P.repeat > 0]].forEach(([k, on]) => {
+    const mb = $(`[data-m=${k}]`, mini);
+    mb.classList.toggle('on', on); mb.classList.toggle('dim', !on);
+  });
   $('.mi', mini).innerHTML = tr ? `${cov(tr)}<div class="mt"><b>${esc(tr.title)}</b><small>${esc(tr.artist)}</small></div>` : `<div class="mt"><b style="color:var(--fg2)">${t('nothing')}</b></div>`;
   if (tr) {
     $('#npt').textContent = tr.title; $('#npa').textContent = tr.artist;
@@ -502,24 +514,26 @@ function npPanel(mode) {
     });
   } else {
     const k = reg(P.q);
-    el.innerHTML = `<h3><span>${t('queue')}</span><button class="pbtn glass" data-act="qclear">${ja ? '次の曲を消去' : 'Clear Next'}</button></h3><div class="tl">` + P.q.map((x, i) => rowHTML(x, i, k, { cur: i === P.i, noMore: 1, qrm: i !== P.i })).join('') + '</div>';
+    el.innerHTML = `<h3><span>${t('queue')}</span><button class="pbtn" data-act="qclear">${ja ? '次の曲を消去' : 'Clear Next'}</button></h3><div class="tl">` + P.q.map((x, i) => rowHTML(x, i, k, { cur: i === P.i, noMore: 1, qrm: i !== P.i })).join('') + '</div>';
   }
 }
 function npMode(m) {
   const on = !np.classList.contains('mode-' + m);
   np.classList.remove('mode-lyrics', 'mode-queue');
   $$('.npfoot button', np).forEach(b => b.classList.remove('on'));
+  const lyBtn = $('.npfoot [data-n=lyrics]', np);
+  if (lyBtn) lyBtn.innerHTML = ic(on && m === 'lyrics' ? 'qbubfill' : 'qbub');
   if (on) { np.classList.add('mode-' + m); npPanel(m); $(`[data-n=${m}]`, np).classList.add('on'); }
 }
 function openNP(m) {
   if (!cur()) return;
+  if (cur().src !== 'youtube' && YTB.shown) ytReveal(false);
   np.classList.add('open'); document.body.classList.add('np-open');
   if (m) { np.classList.remove('mode-lyrics', 'mode-queue'); npMode(m); }
 }
 function closeNP() { np.classList.remove('open'); document.body.classList.remove('np-open'); }
-// 下スワイプで閉じる
 let sy = null;
-np.addEventListener('touchstart', e => { if (!e.target.closest('input,.nppanel')) sy = e.touches[0].clientY; }, { passive: true });
+np.addEventListener('touchstart', e => { if (!e.target.closest('input,.nppanel,.lyoff')) sy = e.touches[0].clientY; }, { passive: true });
 np.addEventListener('touchmove', e => { if (sy == null) return; const dy = e.touches[0].clientY - sy; if (dy > 0) { np.style.transition = 'none'; np.style.transform = `translateY(${dy}px) scale(${1 - dy / 3000})`; } }, { passive: true });
 np.addEventListener('touchend', e => { if (sy == null) return; const dy = e.changedTouches[0].clientY - sy; sy = null; np.style.transition = ''; np.style.transform = ''; if (dy > 120) closeNP(); });
 
@@ -558,38 +572,40 @@ async function toggleFav(tr) {
 let tt;
 function toast(msg, ms = 2200) { const el = $('#toast'); el.textContent = msg; el.classList.add('show'); clearTimeout(tt); tt = setTimeout(() => el.classList.remove('show'), ms); }
 const menuEl = $('#menu');
-/* メニューの開閉(本家の動画を基に調整。動画は0.5倍速なので、実時間の長さに直している)
-   開く: ボタン位置から小さな丸→展開(約0.6秒)、項目はぼかしから順に現れる
-   閉じる: 項目がぼけて消え、ボタン位置へ縮んで戻る(約0.3秒) */
 const menuDur = ms => document.body.classList.contains('noanim') ? 1 : ms;
 const menuStartScale = (w, h) => ({ x: Math.min(.5, 44 / (w || 1)), y: Math.min(.5, 44 / (h || 1)) });
 function menuOpenAnim(w, h) {
-  const el = menuEl, s = menuStartScale(w, h), d = menuDur(600);
+  const el = menuEl, s = menuStartScale(w, h), d = menuDur(520);
   el.animate([
     { transform: `scale(${s.x},${s.y})`, opacity: 0, filter: 'blur(3px)', borderRadius: '24px' },
-    { transform: `scale(${s.x * 1.14},${s.y * 1.18})`, opacity: 1, filter: 'blur(0px)', offset: .14 },
-    { transform: `scale(${s.x * 1.08},${s.y * 1.1})`, offset: .3 },
-    { transform: 'scale(1,1)', borderRadius: '26px', offset: 1 }
+    { transform: `scale(${s.x * 1.12},${s.y * 1.16})`, opacity: 1, filter: 'blur(0px)', offset: .16 },
+    { transform: 'scale(1,1)', borderRadius: '26px', offset: 1 },
   ], { duration: d, easing: 'cubic-bezier(.3,.85,.35,1.02)' });
-  [...el.children].forEach((c, i) => c.animate([
-    { opacity: 0, transform: 'translateY(-8px) scale(.97)', filter: 'blur(8px)' },
-    { opacity: 1, transform: 'none', filter: 'blur(0px)' }
-  ], { duration: menuDur(300), delay: d === 1 ? 0 : 150 + i * 30, easing: 'cubic-bezier(.2,.8,.2,1)', fill: 'backwards' }));
+  [...el.children].filter(c => !c.classList.contains('mhl') && !c.classList.contains('lg-lens-bg')).forEach((c, i) => c.animate([
+    { opacity: 0, transform: 'translateY(-6px) scale(.97)', filter: 'blur(6px)' },
+    { opacity: 1, transform: 'none', filter: 'blur(0px)' },
+  ], { duration: menuDur(260), delay: d === 1 ? 0 : 90 + i * 24, easing: 'cubic-bezier(.2,.8,.2,1)', fill: 'backwards' }));
 }
 function menuSwapAnim() {
-  [...menuEl.children].forEach((c, i) => c.animate([
+  [...menuEl.children].filter(c => !c.classList.contains('mhl') && !c.classList.contains('lg-lens-bg')).forEach((c, i) => c.animate([
     { opacity: 0, transform: 'translateX(14px)', filter: 'blur(4px)' },
-    { opacity: 1, transform: 'none', filter: 'blur(0px)' }
-  ], { duration: menuDur(220), delay: menuDur(i * 18), easing: 'cubic-bezier(.2,.8,.2,1)', fill: 'backwards' }));
+    { opacity: 1, transform: 'none', filter: 'blur(0px)' },
+  ], { duration: menuDur(220), delay: menuDur(i * 16), easing: 'cubic-bezier(.2,.8,.2,1)', fill: 'backwards' }));
 }
 function menu(x, y, items, keep) {
   const el = menuEl, wasOpen = el.classList.contains('show') && !el._closing;
   if (el._closing) { el.getAnimations({ subtree: true }).forEach(a => a.cancel()); el._closing = false; el.style.pointerEvents = ''; }
   if (!keep) el._stack = [];
-  el.innerHTML = items.map((it, i) => it === '-' ? '<hr>' : it.row ? `<div class="mrow">${it.row.map((o, j) => `<button data-i="${i}" data-j="${j}" class="${o.on ? 'on' : ''}">${ic(o.icon)}<span>${esc(o.label)}</span></button>`).join('')}</div>` : `<button data-i="${i}" class="${it.danger ? 'dg' : ''}${it.dim ? ' dm' : ''}">${it.icon ? ic(it.icon) : '<span style="width:22px"></span>'}<span class="mtx">${esc(it.label)}${it.note ? `<small>${esc(it.note)}</small>` : ''}</span></button>`).join('');
+  const bg = el.querySelector(':scope > .lg-lens-bg');
+  el.innerHTML = '<div class="mhl" aria-hidden="true"></div>' + items.map((it, i) => {
+    if (it === '-') return '<hr>';
+    if (it.row) return `<div class="mrow">${it.row.map((o, j) => `<button role="menuitem" data-i="${i}" data-j="${j}" class="${o.on ? 'on' : ''}">${ic(o.icon)}<span>${esc(o.label)}</span></button>`).join('')}</div>`;
+    return `<button role="menuitem" data-i="${i}" class="${it.danger ? 'dg' : ''}${it.dim ? ' dm' : ''}">${it.icon ? ic(it.icon) : '<span style="width:22px"></span>'}<span class="mtx">${esc(it.label)}${it.note ? `<small>${esc(it.note)}</small>` : ''}</span>${it.sub ? `<span class="mchev">${ic('chevr')}</span>` : ''}</button>`;
+  }).join('');
+  if (bg) el.prepend(bg);
   el._items = items; el._pos = [x, y];
   el.classList.add('show');
-  const w = Math.min(330, el.offsetWidth || 260), h = el.offsetHeight;
+  const w = Math.min(312, el.offsetWidth || 260), h = el.offsetHeight;
   const L = Math.max(10, Math.min(x, innerWidth - w - 10));
   let Tp = y; if (Tp + h > innerHeight - 10) Tp = Math.max(10, y - h - 40);
   el.style.left = L + 'px'; el.style.top = Tp + 'px';
@@ -603,16 +619,26 @@ function closeMenu() {
   el._closing = true; el.style.pointerEvents = 'none';
   el.getAnimations({ subtree: true }).forEach(a => a.cancel());
   const s = menuStartScale(el.offsetWidth, el.offsetHeight);
-  [...el.children].forEach(c => c.animate([{ opacity: 1, filter: 'blur(0px)' }, { opacity: 0, filter: 'blur(10px)' }], { duration: menuDur(110), easing: 'ease-out', fill: 'forwards' }));
+  [...el.children].filter(c => !c.classList.contains('mhl') && !c.classList.contains('lg-lens-bg')).forEach(c => c.animate([{ opacity: 1, filter: 'blur(0px)' }, { opacity: 0, filter: 'blur(8px)' }], { duration: menuDur(110), easing: 'ease-out', fill: 'forwards' }));
   const a = el.animate([
     { transform: 'scale(1,1)', opacity: 1, filter: 'blur(0px)' },
-    { transform: `scale(${s.x},${s.y})`, opacity: 0, filter: 'blur(2px)' }
-  ], { duration: menuDur(300), easing: 'cubic-bezier(.45,0,.85,.45)', fill: 'forwards' });
+    { transform: `scale(${s.x},${s.y})`, opacity: 0, filter: 'blur(2px)' },
+  ], { duration: menuDur(260), easing: 'cubic-bezier(.45,0,.85,.45)', fill: 'forwards' });
   a.onfinish = () => {
     el.getAnimations({ subtree: true }).forEach(x => x.cancel());
     el.classList.remove('show'); el.style.pointerEvents = ''; el._closing = false;
   };
 }
+menuEl.addEventListener('pointermove', e => {
+  const b = e.target.closest('#menu > button');
+  const hl = $('.mhl', menuEl);
+  if (!hl) return;
+  if (!b) { hl.style.opacity = '0'; return; }
+  hl.style.opacity = '1';
+  hl.style.height = b.offsetHeight + 'px';
+  hl.style.transform = `translateY(${b.offsetTop}px)`;
+});
+menuEl.addEventListener('pointerleave', () => { const hl = $('.mhl', menuEl); if (hl) hl.style.opacity = '0'; });
 menuEl.addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
   let it = menuEl._items[+b.dataset.i]; if (it.row) it = it.row[+b.dataset.j];
@@ -621,27 +647,35 @@ menuEl.addEventListener('click', e => {
   closeMenu(); it.act && it.act();
 });
 document.addEventListener('pointerdown', e => { if (!e.target.closest('#menu')) closeMenu(); }, true);
-function ask(title, ph = '', val = '', ph2) {
+
+function ask(title, ph = '', val = '', ph2, allowEmpty = false) {
   return new Promise(res => {
     const m = $('#modal');
-    m.innerHTML = `<div class="dlg glass"><h3>${esc(title)}</h3>${ph2 !== undefined ? `<input id="ask2" placeholder="${esc(ph2)}">` : ''}<input id="ask1" placeholder="${esc(ph)}" value="${esc(val)}"><div class="btns"><button data-v="0">${t('cancel')}</button><button data-v="1" class="pri">OK</button></div></div>`;
-    m.classList.add('show'); setTimeout(() => $('#ask1').focus(), 80);
-    const done = ok => { m.classList.remove('show'); const a = $('#ask1').value.trim(), b = $('#ask2') ? $('#ask2').value.trim() : ''; res(ok && a ? (ph2 !== undefined ? [a, b] : a) : null); };
+    m.innerHTML = `<div class="dlg glass"><h3>${esc(title)}</h3><input id="ask1" placeholder="${esc(ph)}" value="${esc(val)}">${ph2 !== undefined ? `<input id="ask2" placeholder="${esc(ph2)}">` : ''}<div class="btns"><button data-v="0">${t('cancel')}</button><button data-v="1" class="pri">OK</button></div></div>`;
+    m.classList.add('show'); setTimeout(() => $('#ask1')?.focus(), 80);
+    const done = ok => {
+      m.classList.remove('show');
+      m.onclick = null; m.onkeydown = null;
+      const a = $('#ask1').value.trim(), b = $('#ask2') ? $('#ask2').value.trim() : '';
+      if (!ok) return res(null);
+      if (!allowEmpty && !a) return res(null);
+      res(ph2 !== undefined ? [a, b] : a);
+    };
     m.onclick = e => { const b = e.target.closest('button'); if (b) done(b.dataset.v === '1'); else if (e.target === m) done(false); };
-    m.onkeydown = e => { if (e.key === 'Enter') done(true); };
+    m.onkeydown = e => { if (e.key === 'Enter') done(true); else if (e.key === 'Escape') done(false); };
   });
 }
 
 /* ============ 共通UI部品 ============ */
 const reg = list => { const k = 'l' + (++S.lk); S.lists[k] = list; return k; };
 function rowHTML(tr, i, k, o = {}) {
-  return `<div class="tr${o.cur ? ' now' : ''}" data-act="play" data-l="${k}" data-i="${i}" data-tid="${esc(tr.id)}">${o.num ? `<span class="tn">${i + 1}</span>` : cov(tr, 'sm')}<div class="ti"><b>${esc(tr.title)}</b><small>${esc(tr.artist)}${tr.album && !o.noAlbum ? ' — ' + esc(tr.album) : ''}</small></div><span class="td">${tr.dur ? fmt(tr.dur) : ''}</span>${o.qrm ? `<button class="ib" data-act="qrm" data-i="${i}">${ic('xmark')}</button>` : o.noMore ? '' : `<button class="ib" data-act="more" data-l="${k}" data-i="${i}">${ic('ellipsis')}</button>`}</div>`;
+  return `<div class="tr${o.cur ? ' now' : ''}" data-act="play" data-l="${k}" data-i="${i}" data-tid="${esc(tr.id)}">${o.num ? `<span class="tn">${i + 1}</span>` : cov(tr, 'sm')}<div class="ti"><b>${esc(tr.title)}</b><small>${esc(tr.artist)}${tr.album && !o.noAlbum ? ' — ' + esc(tr.album) : ''}</small></div><span class="td">${tr.dur ? fmt(tr.dur) : ''}</span>${o.qrm ? `<button class="ib" data-act="qrm" data-i="${i}" aria-label="Remove">${ic('xmark')}</button>` : o.noMore ? '' : `<button class="ib" data-act="more" data-l="${k}" data-i="${i}" aria-label="More">${ic('ellipsis')}</button>`}</div>`;
 }
 function rows(list, o = {}) {
   const k = reg(list), c = cur();
   return `<div class="tl">${list.map((tr, i) => rowHTML(tr, i, k, { ...o, cur: c && c.id === tr.id })).join('')}</div>`;
 }
-const head = (title, right = '', back) => `<header class="ph"><div style="display:flex;align-items:center">${back ? `<button class="ib backb" data-act="back">${ic('chevl')}</button>` : ''}<h1>${esc(title)}</h1></div><div class="pha">${right}<button class="pav" data-act="account" aria-label="Account">${ic('person')}</button></div></header>`;
+const head = (title, right = '', back) => `<header class="ph"><div class="ph-l">${back ? `<button class="ib backb" data-act="back" aria-label="Back">${ic('chevl')}</button>` : ''}<h1>${esc(title)}</h1></div><div class="pha">${right}<button class="pav" data-act="account" aria-label="Account">${ic('person')}</button></div></header>`;
 const spinner = `<div class="ctr"><svg class="ios-spin" viewBox="0 0 40 40" aria-label="Loading">${[...Array(8)].map((_, i) => `<rect x="18" y="2.500" width="4" height="10" rx="2" transform="rotate(${i * 45} 20 20)" opacity="${(.18 + i * .115).toFixed(2)}"/>`).join('')}</svg></div>`;
 const tile = (img, title, sub, attrs, tr) => `<div class="tile" ${attrs}>${img ? `<div class="cov" style="background-image:${esc(cssUrl(img))}"></div>` : cov(tr)}<b>${esc(title)}</b><small>${esc(sub || '')}</small></div>`;
 const albumTile = r => tile((r.artworkUrl100 || '').replace('100x100', '400x400'), r.collectionName, r.artistName, `data-act="go" data-r="ialbum:${r.collectionId}"`);
@@ -670,19 +704,23 @@ function playerMenu(tr, x, y) {
   const r = resolve(tr), inl = lib.has(r.id), isFav = favs.has(r.id);
   const pls = playlists.filter(p => !p.folder).map(p => ({ label: p.name, icon: 'plnote', act: async () => { await addToLib(r, true); p.songs = p.songs || []; if (!p.songs.includes(r.id)) p.songs.push(r.id); saveAll(); toast(t('added')); } })).concat([{ label: t('newPl'), icon: 'plus', act: async () => { const n = await ask(t('newPl'), t('plName')); if (n) { await addToLib(r, true); playlists.push({ id: uid('pl'), name: n, songs: [r.id] }); saveAll(); renderSidebar(); toast(t('added')); } } }]);
   const items = [
-    { row: [{ label: isFav ? (ja ? 'お気に入り解除' : 'Unfavorite') : (ja ? 'お気に入り' : 'Favorite'), icon: isFav ? 'starfill' : 'star', on: isFav, act: () => toggleFav(r) }, { label: ja ? '共有' : 'Share', icon: 'share', act: () => doShare(r.title, r.title + ' - ' + r.artist, shareUrl(r)) }] },
+    { row: [
+      { label: isFav ? (ja ? '解除' : 'Unfav') : (ja ? 'お気に入り' : 'Favorite'), icon: isFav ? 'starfill' : 'star', on: isFav, act: () => toggleFav(r) },
+      { label: ja ? '次に再生' : 'Play Next', icon: 'playnext', act: () => { P.q.splice(P.i + 1, 0, r); toast(t('added')); } },
+      { label: ja ? '共有' : 'Share', icon: 'share', act: () => doShare(r.title, r.title + ' - ' + r.artist, shareUrl(r)) },
+    ] },
     '-',
     { label: ja ? 'プレイリストに追加' : 'Add to Playlist', icon: 'pladd', sub: pls },
     '-',
   ];
   if (r.cid || r.album) items.push({ label: ja ? 'アルバムへ移動' : 'Go to Album', note: r.album || '', icon: 'albsq', act: () => { if (r.cid) { closeNP(); go('ialbum:' + r.cid); } else { closeNP(); S.q = r.album || ''; go('search'); } } });
   items.push({ label: ja ? 'アーティストへ移動' : 'Go to Artist', note: r.artist || '', icon: 'mic', act: () => { closeNP(); go('iartist:' + r.artist); } });
-  items.push({ label: ja ? '歌詞をすべて表示' : 'View Full Lyrics', icon: 'qbub', act: () => { if (!np.classList.contains('mode-lyrics')) npMode('lyrics'); } });
+  items.push({ label: ja ? '歌詞をすべて表示' : 'View Full Lyrics', icon: 'qbub', act: () => { openNP('lyrics'); } });
   items.push('-', { label: ja ? 'おすすめを減らす' : 'Suggest Less Like This', icon: 'thumbd', act: () => { const d = LS.get('dis', []); if (!d.includes(r.id)) d.push(r.id); LS.set('dis', d); toast(ja ? 'おすすめを減らします' : 'Got it — fewer suggestions like this'); } });
   items.push('-');
   items.push({ label: ja ? 'ダウンロードしたものを削除' : 'Remove Download', icon: 'xcirc', dim: !(r.blob && r.dl), act: async () => { if (!(r.blob && r.dl)) return toast(ja ? 'ダウンロードされていません' : 'Not downloaded'); const o = { ...r }; delete o.blob; delete o.dl; dropUrls(o.id); lib.set(o.id, o); await idb.put(o); toast(ja ? 'ダウンロードを削除しました' : 'Download removed'); render(); } });
   items.push(inl ? { label: ja ? 'ライブラリから削除' : 'Remove from Library', icon: 'trash', danger: true, act: async () => { await removeFromLib(r.id); render(); } } : { label: t('addLib'), icon: 'plus', act: () => addToLib(r) });
-  const more = [{ label: ja ? '次に再生' : 'Play Next', icon: 'next', act: () => { P.q.splice(P.i + 1, 0, r); toast(t('added')); } }, { label: ja ? '最後に再生' : 'Play Last', icon: 'list', act: () => { P.q.push(r); toast(t('added')); } }];
+  const more = [{ label: ja ? '最後に再生' : 'Play Last', icon: 'playlast', act: () => { P.q.push(r); toast(t('added')); } }];
   if (!r.blob && r.src !== 'youtube') more.push({ label: ja ? 'オフライン用に保存' : 'Save for Offline', icon: 'download', act: () => saveOffline(r) });
   more.push({ label: ja ? '情報を見る' : 'Get Info', icon: 'infoc', act: () => songInfo(r) }, '-', { label: ja ? '自動再生' + (P.auto ? '：オン' : '：オフ') : 'Autoplay' + (P.auto ? ': On' : ': Off'), icon: 'infinity', act: () => ctl('auto') }, speedItem(), sleepItem(), glassItem(), settingsItem());
   items.push('-', { label: ja ? 'その他の操作' : 'More', icon: 'ellipsis', sub: more });
@@ -692,15 +730,18 @@ function trackMenu(tr, x, y, list, fromPlayer) {
   if (fromPlayer) return playerMenu(tr, x, y);
   const r = resolve(tr), inl = lib.has(r.id), isFav = favs.has(r.id);
   const items = [
-    { label: t('playNext'), icon: 'next', act: () => { P.q.splice(P.i + 1, 0, r); if (P.i < 0) { P.i = 0; load(); } toast(t('added')); } },
-    { label: t('playLast'), icon: 'list', act: () => { P.q.push(r); if (P.i < 0) { P.i = 0; load(); } toast(t('added')); } },
+    { row: [
+      { label: isFav ? (ja ? '解除' : 'Unfav') : (ja ? 'お気に入り' : 'Favorite'), icon: isFav ? 'starfill' : 'star', on: isFav, act: () => toggleFav(r) },
+      { label: t('playNext'), icon: 'playnext', act: () => { P.q.splice(P.i + 1, 0, r); if (P.i < 0) { P.i = 0; load(); } toast(t('added')); } },
+      { label: ja ? '共有' : 'Share', icon: 'share', act: () => doShare(r.title, r.title + ' - ' + r.artist, shareUrl(r)) },
+    ] },
     '-',
-    { label: isFav ? t('rmFav') : t('addFav'), icon: isFav ? 'starfill' : 'star', act: () => toggleFav(r) },
-    { label: t('addPl'), icon: 'plnote', sub: playlists.filter(p => !p.folder).map(p => ({ label: p.name, icon: 'plnote', act: async () => { await addToLib(r, true); p.songs = p.songs || []; if (!p.songs.includes(r.id)) p.songs.push(r.id); saveAll(); toast(t('added')); } })).concat([{ label: t('newPl'), icon: 'plus', act: async () => { const n = await ask(t('newPl'), t('plName')); if (n) { await addToLib(r, true); playlists.push({ id: uid('pl'), name: n, songs: [r.id] }); saveAll(); renderSidebar(); toast(t('added')); } } }]) },
+    { label: t('playLast'), icon: 'playlast', act: () => { P.q.push(r); if (P.i < 0) { P.i = 0; load(); } toast(t('added')); } },
+    { label: t('addPl'), icon: 'pladd', sub: playlists.filter(p => !p.folder).map(p => ({ label: p.name, icon: 'plnote', act: async () => { await addToLib(r, true); p.songs = p.songs || []; if (!p.songs.includes(r.id)) p.songs.push(r.id); saveAll(); toast(t('added')); } })).concat([{ label: t('newPl'), icon: 'plus', act: async () => { const n = await ask(t('newPl'), t('plName')); if (n) { await addToLib(r, true); playlists.push({ id: uid('pl'), name: n, songs: [r.id] }); saveAll(); renderSidebar(); toast(t('added')); } } }]) },
+    '-',
+    { label: ja ? 'アーティストに移動' : 'Go to Artist', icon: 'person2', act: () => { go('iartist:' + r.artist); } },
   ];
-  items.push('-', { label: ja ? 'アーティストに移動' : 'Go to Artist', icon: 'person2', act: () => { go('iartist:' + r.artist); } });
-  if (r.cid) items.push({ label: ja ? 'アルバムに移動' : 'Go to Album', icon: 'stack', act: () => { go('ialbum:' + r.cid); } });
-  items.push({ label: ja ? '共有…' : 'Share…', icon: 'share', act: () => doShare(r.title, r.title + ' - ' + r.artist, shareUrl(r)) });
+  if (r.cid) items.push({ label: ja ? 'アルバムに移動' : 'Go to Album', icon: 'albsq', act: () => { go('ialbum:' + r.cid); } });
   items.push({ label: ja ? '情報を見る' : 'Get Info', icon: 'infoc', act: () => songInfo(r) });
   if (!r.blob && r.src !== 'youtube') items.push({ label: ja ? 'オフライン用に保存' : 'Save for Offline', icon: 'download', act: () => saveOffline(r) });
   else if (r.dl) items.push({ label: ja ? 'オフライン保存済み' : 'Saved Offline', icon: 'check', act: () => {} });
@@ -726,14 +767,13 @@ function render() {
   S.lists = {}; S.lk = 0; S.tok++;
   const el = document.createElement('div'); el.className = 'page'; main.replaceChildren(el);
   const [k, arg] = S.route.split(/:(.*)/s);
-  const fn = { home: vHome, search: vSearch, new: vNew, radio: vRadio, iartist: vIArtist, library: vLibrary, recent: vRecentAdded, top: vTop, artists: vArtists, albums: vAlbums, songs: vSongs, uploads: vUploads, playlists: vPlaylists, fav: vFav, pl: vPl, folder: vFolder, ialbum: vIAlbum, iaitem: vIAItem, lalbum: vLAlbum, lartist: vLArtist }[k] || vHome;
+  const fn = { home: vHome, search: vSearch, new: vNew, radio: vRadio, iartist: vIArtist, library: vLibrary, recent: vRecentAdded, history: vHistory, top: vTop, artists: vArtists, albums: vAlbums, songs: vSongs, uploads: vUploads, playlists: vPlaylists, fav: vFav, pl: vPl, folder: vFolder, ialbum: vIAlbum, iaitem: vIAItem, lalbum: vLAlbum, lartist: vLArtist }[k] || vHome;
   fn(el, arg, S.tok);
 }
 
-/* ============ サイドバー ============ */
+/* ============ サイドバー & スマホ下部タブバー ============ */
 const NAV = [['search', 'search', 'search'], ['home', 'house', 'home'], ['new', 'grid', 'new'], ['radio', 'radio', 'radio']];
 const LIBN = [['recent', 'clock', 'recentAdded'], ['top', 'flame', 'topPlayed'], ['artists', 'mic', 'artists'], ['albums', 'stack', 'albums'], ['songs', 'note1', 'songs'], ['uploads', 'download', 'uploaded']];
-/* --- 小さなスプリング物理エンジン --- */
 class Spr {
   constructor(x, k, c, ex = .05, ev = .5) { this.x = x; this.t = x; this.v = 0; this.k = k; this.c = c; this.ex = ex; this.ev = ev; }
   step(dt) { this.v += (this.k * (this.t - this.x) - this.c * this.v) * dt; this.x += this.v * dt; }
@@ -741,29 +781,45 @@ class Spr {
 }
 const PT = [['home', 'pthome', 'home'], ['new', 'ptgrid', 'new'], ['radio', 'ptradio', 'radio'], ['library', 'ptlib', 'library']];
 const isPhone = () => /iPhone|iPod/.test(navigator.userAgent) || innerWidth <= 700;
+
 function vLibrary(el) {
-  el.innerHTML = head(t('library')) + `<div class="tl libl">${LIBN.map(([r, i, l]) => `<div class="tr" data-act="go" data-r="${r}"><span class="lic">${ic(i)}</span><div class="ti"><b>${t(l)}</b></div>${ic('chevr')}</div>`).join('')}<div class="tr" data-act="go" data-r="playlists"><span class="lic">${ic('grid')}</span><div class="ti"><b>${t('allPl')}</b></div>${ic('chevr')}</div><div class="tr" data-act="go" data-r="fav"><span class="lic">${ic('star')}</span><div class="ti"><b>${t('fav')}</b></div>${ic('chevr')}</div></div>`;
+  const recentAdded = allSongs().sort((a, b) => (b.added || 0) - (a.added || 0)).slice(0, 8);
+  const k = reg(recentAdded);
+  el.innerHTML = head(t('library'))
+    + `<div class="tl libl">${LIBN.map(([r, i, l]) => `<div class="tr" data-act="go" data-r="${r}"><span class="lic">${ic(i)}</span><div class="ti"><b>${t(l)}</b></div>${ic('chevr')}</div>`).join('')}<div class="tr" data-act="go" data-r="playlists"><span class="lic">${ic('grid')}</span><div class="ti"><b>${t('allPl')}</b></div>${ic('chevr')}</div><div class="tr" data-act="go" data-r="fav"><span class="lic">${ic('star')}</span><div class="ti"><b>${t('fav')}</b></div>${ic('chevr')}</div></div>`
+    + (recentAdded.length ? `<h2>${t('recentAdded')}</h2><div class="grid">${recentAdded.map((tr, i) => tile(null, tr.title, tr.artist, `data-act="play" data-l="${k}" data-i="${i}"`, tr)).join('')}</div>` : '');
 }
 function buildPhone() {
   const el = $('#ptab'); if (!el || el.firstChild) return;
-  el.innerHTML = `<div class="pt glass"><i class="ptsel"></i><div class="ptrow">${PT.map(([r, i, l]) => `<button data-act="go" data-r="${r}">${ic(i)}<span>${t(l)}</span></button>`).join('')}</div><div class="tblens"><div class="lensv"></div><div class="lspec"></div></div></div><button class="ps glass" data-act="go" data-r="search" aria-label="Search">${ic('search')}</button>`;
-  const pt = $('.pt', el);
+  el.innerHTML = `<div class="ptbar glass"><i class="ptsel"></i><div class="ptrow">${PT.map(([r, i, l]) => `<button data-act="go" data-r="${r}">${ic(i)}<span>${t(l)}</span></button>`).join('')}</div><div class="tblens"><div class="lensv"></div><div class="lspec"></div></div></div><button class="ps glass" data-act="go" data-r="search" aria-label="Search">${ic('search')}</button>`;
+  const pt = $('.ptbar', el);
   pt.addEventListener('pointerdown', e => {
     const b = e.target.closest('.ptrow button'); if (!b || (e.pointerType === 'mouse' && e.button)) return;
     if (document.body.classList.contains('min')) return;
-    qDown = { x: e.clientX, y: e.clientY }; clearTimeout(qT);
-    const pid = e.pointerId, x0 = e.clientX; qT = setTimeout(() => { if (qDown) qOpen(pid, x0, b); }, 320);
+    qDown = { x: e.clientX, y: e.clientY, pid: e.pointerId, btn: b }; clearTimeout(qT);
+    qT = setTimeout(() => { if (qDown) qOpen(qDown.pid, qDown.x, qDown.btn); }, 180);
   });
   pt.addEventListener('pointermove', e => {
     if (!qDown) return;
-    if (qOn) qMove(e.clientX); else if (Math.hypot(e.clientX - qDown.x, e.clientY - qDown.y) > 12) { clearTimeout(qT); qDown = null; }
+    if (qOn) { qMove(e.clientX); return; }
+    const dx = Math.abs(e.clientX - qDown.x), dy = Math.abs(e.clientY - qDown.y);
+    if (dy > 12) { clearTimeout(qT); qDown = null; return; }
+    if (dx > 8 && dx > dy) { clearTimeout(qT); qOpen(qDown.pid, e.clientX, qDown.btn); }
   });
   const end = () => { clearTimeout(qT); if (qOn) qClose(); qDown = null; };
   pt.addEventListener('pointerup', end); pt.addEventListener('pointercancel', end);
-  el.addEventListener('click', e => { if (qGuard) { e.stopPropagation(); e.preventDefault(); return; } if (document.body.classList.contains('min') && e.target.closest('.pt')) { e.stopPropagation(); e.preventDefault(); document.body.classList.remove('min'); } }, true);
+  pt.addEventListener('transitionend', e => { if (e.propertyName === 'width' && !document.body.classList.contains('min')) qSel($('.ptrow button.on', el)); });
+  if (window.ResizeObserver) new ResizeObserver(() => { if (!qOn && !document.body.classList.contains('min')) qSel($('.ptrow button.on', el)); }).observe(pt);
+  el.addEventListener('click', e => {
+    if (qGuard) { e.stopPropagation(); e.preventDefault(); return; }
+    if (document.body.classList.contains('min') && e.target.closest('.ptbar')) { e.stopPropagation(); e.preventDefault(); document.body.classList.remove('min'); return; }
+    const b = e.target.closest('[data-r]');
+    if (b && b.dataset.r === S.route && !np.classList.contains('open')) { e.stopPropagation(); e.preventDefault(); main.scrollTo({ top: 0, behavior: 'smooth' }); }
+  }, true);
 }
+
 const qX = new Spr(0, 520, 34), qS = new Spr(.8, 380, 15, .002, .02), qO = new Spr(0, 520, 50, .01, .05), qSPR = [qX, qS, qO];
-let qOn = false, qLW = 100, qHov = null, qClone = null, qT = 0, qRaf = 0, qLast = 0, qDown = null, qGuard = false, qFid = null;
+let qOn = false, qLW = 100, qHov = null, qClone = null, qT = 0, qRaf = 0, qLast = 0, qDown = null, qGuard = false, qGlass = null;
 function qKick() { if (!qRaf) { qLast = performance.now(); qRaf = requestAnimationFrame(qLoop); } }
 function qLoop(ts) {
   const dt = Math.min(.033, (ts - qLast) / 1000 || .016); qLast = ts;
@@ -771,7 +827,7 @@ function qLoop(ts) {
   qDraw(); qRaf = (qOn || !qSPR.every(s => s.rest)) ? requestAnimationFrame(qLoop) : 0;
 }
 function qDraw() {
-  const pt = $('#ptab .pt'); if (!pt) return; const lens = $('.tblens', pt), row = $('.ptrow', pt);
+  const pt = $('#ptab .ptbar'); if (!pt) return; const lens = $('.tblens', pt), row = $('.ptrow', pt);
   if (qClone && qO.x > .01) {
     const ls = Math.min(.4, Math.abs(qX.v) / 1500), sx = qS.x * (1 + ls), sy = qS.x * (1 - ls * .5), left = qX.x - qLW / 2;
     lens.style.opacity = Math.min(1, qO.x);
@@ -779,28 +835,35 @@ function qDraw() {
     lens.style.setProperty('--st', ls.toFixed(3));
     qClone.style.left = (-left).toFixed(2) + 'px';
     const off = (.5 + ls * 7).toFixed(2);
-    qClone.style.filter = `drop-shadow(${-off}px 0 0 rgba(255,60,120,.45)) drop-shadow(${off}px 0 0 rgba(60,170,255,.45))`;
+    qClone.style.filter = `drop-shadow(${-off}px 0 0 rgba(255,60,120,.42)) drop-shadow(${off}px 0 0 rgba(60,170,255,.42))`;
     const hw = qLW * sx * Math.min(1, qO.x * 1.4), a = qX.x - hw / 2, b = qX.x + hw / 2;
     row.style.webkitMaskImage = row.style.maskImage = `linear-gradient(90deg,#000 ${a - 4}px,transparent ${a + 1}px,transparent ${b - 1}px,#000 ${b + 4}px)`;
   } else if (qClone && qO.t === 0) {
-    lens.style.opacity = 0; row.style.webkitMaskImage = row.style.maskImage = ''; qClone.remove(); qClone = null; pt.classList.remove('lensing'); renderPhone();
+    lens.style.opacity = 0; row.style.webkitMaskImage = row.style.maskImage = ''; qClone.remove(); qClone = null; pt.classList.remove('lensing');
+    if (qGlass) qGlass.update({ hidden: true });
+    renderPhone();
   }
 }
-function qSel(b) { const sel = $('#ptab .ptsel'); if (sel && b) { sel.style.opacity = 1; sel.style.width = b.offsetWidth + 'px'; sel.style.transform = `translateX(${b.offsetLeft}px)`; } }
+function qSel(b) { const sel = $('#ptab .ptsel'); if (sel && b && b.offsetWidth) { sel.style.opacity = 1; sel.style.width = b.offsetWidth + 'px'; sel.style.transform = `translateX(${b.offsetLeft}px)`; } }
 function qOpen(pid, x, pressed) {
-  const pt = $('#ptab .pt'), row = $('.ptrow', pt), lens = $('.tblens', pt), act = $('.ptrow button.on', pt) || pressed;
+  const pt = $('#ptab .ptbar'), row = $('.ptrow', pt), lens = $('.tblens', pt), act = $('.ptrow button.on', pt) || pressed;
+  if (!pt || !act) return;
   qOn = true; qHov = act.dataset.r; qLW = act.offsetWidth + 22; lens.style.width = qLW + 'px'; pt.classList.add('lensing');
   if (qClone) qClone.remove();
   qClone = row.cloneNode(true); qClone.removeAttribute('style'); qClone.className = 'ptc'; qClone.style.width = row.offsetWidth + 'px';
-  $('.lensv', lens).prepend(qClone);
-  if (glassOn() && $('#rfdefs')) { const lh = lens.offsetHeight; try { const nid = rfFilter({ id: 'rfq', w: Math.round(qLW), h: lh, B: Math.min(lh * .3, 17), k: .9 * ST.refr }); $('.lensv', lens).style.filter = 'url(#' + nid + ')'; const o = document.getElementById(qFid); if (o) o.remove(); qFid = nid; } catch {} } else $('.lensv', lens).style.filter = '';
-  qX.x = qX.t = act.offsetLeft + act.offsetWidth / 2; qX.v = 0; qS.x = .8; qS.v = 0; qS.t = 1.3; qO.x = .02; qO.t = 1;
+  const lv = $('.lensv', lens); lv.prepend(qClone);
+  if (glassOn()) {
+    const opts = { hidden: false, refraction: 16 * ST.refr, bezel: .72, curvature: 3.5, ior: 1.5, chroma: .14, specular: .78, specularWidth: 2, saturate: 1.35 };
+    if (!qGlass) qGlass = createGlass(lv, { fit: true, ...opts });
+    else qGlass.update(opts);
+  } else if (qGlass) qGlass.update({ hidden: true });
+  qX.x = qX.t = act.offsetLeft + act.offsetWidth / 2; qX.v = 0; qS.x = .8; qS.v = 0; qS.t = 1.28; qO.x = .02; qO.t = 1;
   try { pt.setPointerCapture(pid); } catch {}
   if (navigator.vibrate) navigator.vibrate(10);
   qMove(x);
 }
 function qMove(x) {
-  const pt = $('#ptab .pt'), r = pt.getBoundingClientRect(), px = Math.max(0, Math.min(x - r.left, r.width));
+  const pt = $('#ptab .ptbar'), r = pt.getBoundingClientRect(), px = Math.max(0, Math.min(x - r.left, r.width));
   qX.t = Math.max(qLW / 2 - 8, Math.min(px, r.width - qLW / 2 + 8));
   const btns = $$('.ptrow button', pt), b = btns.find(b => px >= b.offsetLeft && px <= b.offsetLeft + b.offsetWidth) || btns[btns.length - 1];
   if (b.dataset.r !== qHov) { qHov = b.dataset.r; if (navigator.vibrate) navigator.vibrate(6); }
@@ -809,10 +872,10 @@ function qMove(x) {
 }
 function qClose() {
   qOn = false; qGuard = true; setTimeout(() => qGuard = false, 160);
-  const pt = $('#ptab .pt'), b = $$('.ptrow button', pt).find(b => b.dataset.r === qHov);
+  const pt = $('#ptab .ptbar'), b = $$('.ptrow button', pt).find(b => b.dataset.r === qHov);
   if (b) { qX.t = b.offsetLeft + b.offsetWidth / 2; qSel(b); }
-  qS.t = 1; setTimeout(() => { qO.t = 0; qKick(); }, 120);
-  if (qHov) go(qHov);
+  qS.t = 1; setTimeout(() => { qO.t = 0; qKick(); }, 110);
+  if (qHov && qHov !== S.route) go(qHov);
   qKick();
 }
 function renderPhone() {
@@ -822,7 +885,8 @@ function renderPhone() {
   $$('.ptrow button', el).forEach(b => b.classList.toggle('on', b.dataset.r === act));
   $('.ps', el).classList.toggle('on', act === 'search');
   const on = $('.ptrow button.on', el), sel = $('.ptsel', el);
-  if (on) qSel(on); else sel.style.opacity = 0;
+  if (on && !document.body.classList.contains('min')) requestAnimationFrame(() => qSel(on));
+  else if (sel) sel.style.opacity = 0;
 }
 let lastSY = 0;
 function phoneScroll() {
@@ -834,13 +898,12 @@ function phoneScroll() {
   if (Math.abs(d) > 14 || y < 30) lastSY = y;
 }
 main.addEventListener('scroll', phoneScroll, { passive: true });
-function fitH() { return; /* v50: 高さは CSS(inset:0 / height:100%) に任せる */ }
-fitH(); addEventListener('resize', fitH); addEventListener('orientationchange', () => setTimeout(fitH, 300)); if (window.visualViewport) visualViewport.addEventListener('resize', fitH);
 function applyPhone() {
-  fitH(); const p = isPhone(); document.body.classList.toggle('phone', p);
-  if (p) { setSB(false); renderPhone(); rfSizes(); rfKick(600); }
+  const p = isPhone(); document.body.classList.toggle('phone', p);
+  if (p) { setSB(false); renderPhone(); } else document.body.classList.remove('min');
 }
 addEventListener('resize', () => { applyPhone(); });
+
 function renderSidebar() {
   const scTop = ($('#sidebar .sbscroll') || { scrollTop: 0 }).scrollTop;
   renderTop(); renderPhone();
@@ -848,13 +911,16 @@ function renderSidebar() {
   const grp = (id, label, body) => `<button class="sg${S.col[id] ? ' c' : ''}" data-act="col" data-id="${id}"><span>${label}</span>${ic('chevd')}</button><div class="sgc${S.col[id] ? ' c' : ''}"><div>${body}</div></div>`;
   const pinHTML = pins.length ? pins.map((p, i) => `<button class="ni${S.route === p.r ? ' on' : ''}" data-act="${S.edit ? 'unpin' : 'go'}" data-r="${esc(p.r)}" data-i="${i}">${S.edit ? `<span class="rm">${ic('xmark')}</span>` : ic(p.r === 'fav' ? 'star' : p.r.startsWith('pl') || p.r.startsWith('folder') ? 'plnote' : 'stack')}<span>${esc(p.name)}</span></button>`).join('') : '';
   const pl = playlists.filter(p => !p.parent).map(p => ni((p.folder ? 'folder:' : 'pl:') + p.id, p.folder ? 'folder' : 'plnote', p.name)).join('');
-  $('#sidebar').innerHTML = `
-    <div class="sbh"><button class="ib round" style="background:rgba(255,255,255,.5);font-size:21px" data-act="mode" data-m="tabs" aria-label="Tab bar">${ic('tabbar')}</button></div>
+  const sb = $('#sidebar');
+  const bg = sb.querySelector(':scope > .lg-lens-bg');
+  sb.innerHTML = `
+    <div class="sbh"><button class="ib round" data-act="mode" data-m="tabs" aria-label="Tab bar">${ic('tabbar')}</button></div>
     <div class="sbscroll">${NAV.map(([r, i, l]) => ni(r, i, t(l))).join('')}
       ${grp('lib', t('library'), `<button class="sg sgi${S.col.pins ? ' c' : ''}" data-act="col" data-id="pins">${ic('pin')}<span>${t('pins')}</span>${ic('chevd')}</button><div class="sgc${S.col.pins ? ' c' : ''}"><div>${pinHTML}</div></div>` + LIBN.map(([r, i, l]) => ni(r, i, t(l))).join(''))}
       ${grp('pls', t('playlists'), ni('playlists', 'grid9', t('allPl')) + ni('fav', 'favtile', t('fav')) + pl)}
       <div style="height:12px"></div></div>
     <div class="profrow"><button class="prof" data-act="account"><span class="avatar">${ic('person')}</span><span>${esc(uname || t('name'))}</span></button><button class="ib" data-act="settings" aria-label="Settings">${ic('sliders')}</button></div>`;
+  if (bg) sb.prepend(bg);
   const scEl = $('#sidebar .sbscroll'); if (scEl) scEl.scrollTop = scTop;
 }
 
@@ -890,11 +956,16 @@ async function vHome(el, _, tok) {
   const mood = `<div class="pick mood" data-act="station" data-term="${ja ? 'リラックス' : 'relax chill'}"><svg class="art" viewBox="0 0 100 133" preserveAspectRatio="xMidYMid slice"><g fill="none" stroke="#fff" stroke-width="1.4" opacity=".9"><ellipse cx="55" cy="26" rx="22" ry="9"/><ellipse cx="50" cy="50" rx="36" ry="14"/><ellipse cx="46" cy="82" rx="44" ry="20"/></g></svg><small>${t('moodFor')}</small><b>${t('relax')}</b><p>${t('relaxD')}</p></div>`;
   const rp = topTracks(5), replay = rp.length ? `<div class="pick replay" data-act="go" data-r="top"><i>${ja ? 'リプレイ' : 'Replay'}</i><strong>${ja ? 'あなたの<br>ベスト' : 'Your<br>Best'}</strong><small>${esc([...new Set(rp.map(x => x.artist))].slice(0, 4).join(', '))}</small></div>` : '';
   el.innerHTML = head(t('home')) + `<h2>${t('topPicks')}</h2><div class="hs" id="picks">${replay}${station}${mood}</div>
-    <h2>${t('recent')} ${ic('chevr')}</h2><div id="rec"></div><div id="heavy"></div><div id="yts"></div><div id="charts"></div><div id="trend"></div>`;
+    <h2 class="clk" data-act="go" data-r="history">${t('recent')} ${ic('chevr')}</h2><div id="rec"></div><div id="heavy"></div><div id="yts"></div><div id="charts"></div><div id="trend"></div>`;
   const rl = recent.map(unslim).filter(Boolean).slice(0, 14);
-  $('#rec', el).innerHTML = rl.length ? `<div class="hs">${rl.map((tr, i) => { const k = reg(rl); return tile(null, tr.title, tr.artist, `data-act="play" data-l="${k}" data-i="${i}"`, tr); }).join('')}</div>` : `<small>${t('noRecent')}</small>`;
+  if (rl.length) {
+    const k = reg(rl);
+    $('#rec', el).innerHTML = `<div class="hs">${rl.map((tr, i) => tile(null, tr.title, tr.artist, `data-act="play" data-l="${k}" data-i="${i}"`, tr)).join('')}</div>`;
+  } else {
+    $('#rec', el).innerHTML = `<small>${t('noRecent')}</small>`;
+  }
   const hv = topTracks(14).filter(x => cnt[x.id] > 1);
-  if (hv.length) { const k = reg(hv); $('#heavy', el).innerHTML = `<h2>${t('heavy')} ${ic('chevr')}</h2><div class="hs">${hv.map((x, i) => tile(null, x.title, x.artist, `data-act="play" data-l="${k}" data-i="${i}"`, x)).join('')}</div>`; }
+  if (hv.length) { const k = reg(hv); $('#heavy', el).innerHTML = `<h2 class="clk" data-act="go" data-r="top">${t('heavy')} ${ic('chevr')}</h2><div class="hs">${hv.map((x, i) => tile(null, x.title, x.artist, `data-act="play" data-l="${k}" data-i="${i}"`, x)).join('')}</div>`; }
   ytShelves(el, tok);
   try {
     const als = await itAlbums(ja ? 'J-POP ヒット' : 'top hits', 14); if (tok !== S.tok) return;
@@ -970,8 +1041,8 @@ function vRadio(el) {
 }
 async function station(term) {
   if (term === '__mix') {
-    const cnt = {}; recent.map(unslim).filter(Boolean).forEach(x => cnt[x.artist] = (cnt[x.artist] || 0) + 1);
-    term = Object.entries(cnt).sort((a, b) => b[1] - a[1])[0]?.[0] || (ja ? 'J-POP' : 'pop hits');
+    const cnt2 = {}; recent.map(unslim).filter(Boolean).forEach(x => cnt2[x.artist] = (cnt2[x.artist] || 0) + 1);
+    term = Object.entries(cnt2).sort((a, b) => b[1] - a[1])[0]?.[0] || (ja ? 'J-POP' : 'pop hits');
   }
   toast(t('preparing'), 8000);
   try { let l = []; try { l = await auSearch(term, 40); } catch {} if (l.length < 5) l = await itSongs(term, 50); l = shuf(l); if (!l.length) throw 0; P.shuffle = true; play(l, 0); toast(term, 1500); }
@@ -979,12 +1050,13 @@ async function station(term) {
 }
 
 /* ============ ライブラリ ============ */
-const uploadBtns = () => `<button class="pbtn glass" data-act="upload">${ic('upload')}${t('upload')}</button><button class="pbtn glass" data-act="addurl">${ic('link')}${t('addUrl')}</button>`;
+const uploadBtns = () => `<div class="actrow"><button class="pbtn glass" data-act="upload">${ic('upload')}${t('upload')}</button><button class="pbtn glass" data-act="addurl">${ic('link')}${t('addUrl')}</button></div>`;
 const allSongs = () => [...lib.values()];
-function vSongs(el) { const l = allSongs().sort((a, b) => a.title.localeCompare(b.title, ja ? 'ja' : 'en')); el.innerHTML = head(t('songs'), uploadBtns()) + (l.length ? playBtns(l) + rows(l) : emptyHTML('note', t('noSongs'))); }
-function vUploads(el) { const l = allSongs().filter(x => x.src === 'upload' || x.src === 'url').sort((a, b) => b.added - a.added); el.innerHTML = head(t('uploaded'), uploadBtns()) + (l.length ? playBtns(l) + rows(l) : emptyHTML('download', t('noSongs'))); }
+function vSongs(el) { const l = allSongs().sort((a, b) => a.title.localeCompare(b.title, ja ? 'ja' : 'en')); el.innerHTML = head(t('songs')) + uploadBtns() + (l.length ? playBtns(l) + rows(l) : emptyHTML('note', t('noSongs'))); }
+function vUploads(el) { const l = allSongs().filter(x => x.src === 'upload' || x.src === 'url').sort((a, b) => (b.added || 0) - (a.added || 0)); el.innerHTML = head(t('uploaded')) + uploadBtns() + (l.length ? playBtns(l) + rows(l) : emptyHTML('download', t('noSongs'))); }
+function vHistory(el) { const l = recent.map(unslim).filter(Boolean); el.innerHTML = head(t('recent')) + (l.length ? playBtns(l) + rows(l) : emptyHTML('clock', t('noRecent'))); }
 function vTop(el) { const l = topTracks(50); el.innerHTML = head(t('topPlayed')) + (l.length ? playBtns(l) + rows(l) : emptyHTML('flame', t('noRecent'))); }
-function vRecentAdded(el) { const l = allSongs().sort((a, b) => b.added - a.added); el.innerHTML = head(t('recentAdded'), uploadBtns()) + (l.length ? rows(l) : emptyHTML('clock', t('noSongs'))); }
+function vRecentAdded(el) { const l = allSongs().sort((a, b) => (b.added || 0) - (a.added || 0)); el.innerHTML = head(t('recentAdded')) + uploadBtns() + (l.length ? rows(l) : emptyHTML('clock', t('noSongs'))); }
 function playBtns(l) { const k = reg(l); return `<div class="dbtn" style="margin:6px 0 14px"><button class="pbtn glass" data-act="playall" data-l="${k}">${ic('play')}${t('play')}</button><button class="pbtn glass" data-act="playall" data-l="${k}" data-sh="1">${ic('shuffle')}${t('shuffle')}</button></div>`; }
 function groupBy(l, f) { const m = new Map(); l.forEach(x => { const k = f(x); (m.get(k) || m.set(k, []).get(k)).push(x); }); return m; }
 function vArtists(el) {
@@ -1001,9 +1073,9 @@ const doShare = async (title, text, url) => {
 const shareUrl = tr => /^https?:/.test(tr.url || '') && tr.src !== 'itunes' ? tr.url : (tr.cid ? `https://music.apple.com/album/${tr.cid}` : `https://www.google.com/search?q=${encodeURIComponent(tr.title + ' ' + tr.artist)}`);
 function listItems(l, name) {
   return [
-    { label: t('playNext'), icon: 'next', act: () => { if (P.i < 0) { play(l, 0); } else P.q.splice(P.i + 1, 0, ...l); toast(t('added')); } },
-    { label: t('playLast'), icon: 'list', act: () => { if (P.i < 0) { play(l, 0); } else P.q.push(...l); toast(t('added')); } },
-    { label: t('addPl'), icon: 'plnote', sub: playlists.filter(p => !p.folder).map(p => ({ label: p.name, icon: 'plnote', act: async () => { for (const r of l) { await addToLib(r, true); p.songs = p.songs || []; if (!p.songs.includes(r.id)) p.songs.push(r.id); } saveAll(); toast(t('added')); } })).concat([{ label: t('newPl'), icon: 'plus', act: async () => { const n = await ask(t('newPl'), t('plName'), name); if (n) { for (const r of l) await addToLib(r, true); playlists.push({ id: uid('pl'), name: n, songs: l.map(r => r.id) }); saveAll(); renderSidebar(); toast(t('added')); } } }]) },
+    { label: t('playNext'), icon: 'playnext', act: () => { if (P.i < 0) { play(l, 0); } else P.q.splice(P.i + 1, 0, ...l); toast(t('added')); } },
+    { label: t('playLast'), icon: 'playlast', act: () => { if (P.i < 0) { play(l, 0); } else P.q.push(...l); toast(t('added')); } },
+    { label: t('addPl'), icon: 'pladd', sub: playlists.filter(p => !p.folder).map(p => ({ label: p.name, icon: 'plnote', act: async () => { for (const r of l) { await addToLib(r, true); p.songs = p.songs || []; if (!p.songs.includes(r.id)) p.songs.push(r.id); } saveAll(); toast(t('added')); } })).concat([{ label: t('newPl'), icon: 'plus', act: async () => { const n = await ask(t('newPl'), t('plName'), name); if (n) { for (const r of l) await addToLib(r, true); playlists.push({ id: uid('pl'), name: n, songs: l.map(r => r.id) }); saveAll(); renderSidebar(); toast(t('added')); } } }]) },
     { label: ja ? '共有…' : 'Share…', icon: 'share', act: () => doShare(name || '', l.slice(0, 10).map(x => x.title + ' - ' + x.artist).join('\n'), location.href) },
   ];
 }
@@ -1018,13 +1090,13 @@ async function vIArtist(el, name, tok) {
   const loc = allSongs().filter(x => x.artist === name);
   const all = [...loc, ...tracks.filter(x => !loc.some(y => y.id === x.id))];
   const after = albums.length ? `<h2>${ja ? 'アルバム' : 'Albums'}</h2><div class="hs">${albums.map(albumTile).join('')}</div>` : '';
-  const sim = au1.filter(x => !m(x)).slice(0, 12), k2 = reg(sim);
+  const sim = au1.filter(x => !m(x)).slice(0, 12);
   const sm = sim.length ? `<h2>${ja ? '似ているアーティスト' : 'Similar Artists'}</h2><div class="hs">${[...new Map(sim.map(x => [x.artist, x])).values()].map(x => `<div class="tile" data-act="go" data-r="iartist:${esc(x.artist)}"><div style="border-radius:50%;overflow:hidden">${cov(x)}</div><b style="text-align:center">${esc(x.artist)}</b></div>`).join('')}</div>` : '';
   detail(el, { title: name, sub: [a && a.primaryGenreName, `${all.length} ${t('songsN')}`].filter(Boolean).join(' · '), art: albums[0] && (albums[0].artworkUrl100 || '').replace('100x100', '600x600'), tracks: all, noAlbum: false, after: after + sm, menu: [pinItem('iartist:' + name, name)] });
 }
 function detail(el, o) {
   const l = o.tracks, k = reg(l);
-  el.innerHTML = head('', `<button class="ib glass" data-act="hmore">${ic('ellipsis')}</button>`, true) + `<div class="dhead">${o.art ? `<div class="cov hd" style="background-image:${esc(cssUrl(o.art))}"></div>` : (o.collage || cov(l[0], 'hd'))}<div><h1>${esc(o.title)}</h1><p>${esc(o.sub || '')}</p><div class="dbtn"><button class="pbtn glass" data-act="playall" data-l="${k}">${ic('play')}${t('play')}</button><button class="pbtn glass" data-act="playall" data-l="${k}" data-sh="1">${ic('shuffle')}${t('shuffle')}</button></div></div></div>${l.length ? rows(l, { num: o.num, noAlbum: o.noAlbum }) : emptyHTML(o.icon || 'note', o.empty || t('noSongs'))}${o.after || ''}`;
+  el.innerHTML = head('', `<button class="ib glass" data-act="hmore" aria-label="More">${ic('ellipsis')}</button>`, true) + `<div class="dhead">${o.art ? `<div class="cov hd" style="background-image:${esc(cssUrl(o.art))}"></div>` : (o.collage || cov(l[0], 'hd'))}<div><h1>${esc(o.title)}</h1><p>${esc(o.sub || '')}</p><div class="dbtn"><button class="pbtn glass" data-act="playall" data-l="${k}">${ic('play')}${t('play')}</button><button class="pbtn glass" data-act="playall" data-l="${k}" data-sh="1">${ic('shuffle')}${t('shuffle')}</button></div></div></div>${l.length ? rows(l, { num: o.num, noAlbum: o.noAlbum }) : emptyHTML(o.icon || 'note', o.empty || t('noSongs'))}${o.after || ''}`;
   S.hmore = l.length ? [...(o.menu || []), '-', ...listItems(l, o.title)] : (o.menu || null);
 }
 function vLAlbum(el, k) { const l = allSongs().filter(x => x.artist + '|' + x.album === k); detail(el, { title: l[0]?.album || '—', sub: l[0]?.artist, tracks: l, noAlbum: true, menu: [pinItem(`lalbum:${k}`, l[0]?.album || '—')] }); }
@@ -1047,13 +1119,13 @@ async function vIAItem(el, id, tok) {
 }
 const pinItem = (r, name) => pins.some(p => p.r === r) ? { label: t('unpin'), icon: 'pin', act: () => { pins = pins.filter(p => p.r !== r); saveAll(); renderSidebar(); } } : { label: t('pin'), icon: 'pin', act: () => { pins.push({ r, name }); saveAll(); renderSidebar(); toast(t('added')); } };
 
-/* ============ プレイリスト ============ */
+/* ============ プレイリスト (.pltile 使用) ============ */
 const plSongs = p => (p.songs || []).map(id => lib.get(id)).filter(Boolean);
 const collageOf = p => { const a = plSongs(p).filter(x => x.art).slice(0, 4); if (a.length >= 4) return `<div class="collage">${a.map(x => cov(x)).join('')}</div>`; return a.length ? cov(a[0]) : `<div class="cov gen" style="--h:${hue(p.name)}">${ic('plnote')}</div>`; };
 function vPlaylists(el) {
   const top = playlists.filter(p => !p.parent);
-  el.innerHTML = head(t('playlists'), `<button class="ib glass" data-act="plmenu">${ic('ellipsis')}</button>`) +
-    `<div class="grid"><div class="pt" data-act="go" data-r="fav"><div class="favtile">${ic('starfill')}</div><b>${t('fav')} ★</b></div>${top.map(p => `<div class="pt" data-act="go" data-r="${p.folder ? 'folder' : 'pl'}:${p.id}">${p.folder ? `<div class="favtile" style="color:var(--fg2)">${ic('folder')}</div>` : collageOf(p)}<b>${esc(p.name)}</b><small>${p.folder ? playlists.filter(x => x.parent === p.id).length + ' ' + t('pls') : plSongs(p).length + ' ' + t('songsN')}</small><button class="ib glass dots" data-act="pmore" data-id="${p.id}">${ic('ellipsis')}</button></div>`).join('')}</div>`;
+  el.innerHTML = head(t('playlists'), `<button class="ib glass" data-act="plmenu" aria-label="Playlist menu">${ic('ellipsis')}</button>`) +
+    `<div class="grid"><div class="pltile" data-act="go" data-r="fav"><div class="favtile">${ic('starfill')}</div><b>${t('fav')} ★</b></div>${top.map(p => `<div class="pltile" data-act="go" data-r="${p.folder ? 'folder' : 'pl'}:${p.id}">${p.folder ? `<div class="favtile" style="color:var(--fg2)">${ic('folder')}</div>` : collageOf(p)}<b>${esc(p.name)}</b><small>${p.folder ? playlists.filter(x => x.parent === p.id).length + ' ' + t('pls') : plSongs(p).length + ' ' + t('songsN')}</small><button class="ib glass dots" data-act="pmore" data-id="${p.id}" aria-label="More">${ic('ellipsis')}</button></div>`).join('')}</div>`;
 }
 function vFav(el) { const l = [...favs].map(id => lib.get(id)).filter(Boolean); detail(el, { title: t('fav'), sub: `${l.length} ${t('songsN')}`, tracks: l, empty: t('notFav'), icon: 'star', collage: `<div class="cov hd" style="display:grid;place-items:center;font-size:90px;color:var(--acc);background:var(--card)">${ic('starfill')}</div>`, menu: [pinItem('fav', t('fav'))] }); }
 function vPl(el, id) {
@@ -1062,7 +1134,7 @@ function vPl(el, id) {
 }
 function vFolder(el, id) {
   const f = playlists.find(x => x.id === id); if (!f) return go('playlists'); const ch = playlists.filter(x => x.parent === id);
-  el.innerHTML = head(f.name, `<button class="ib glass" data-act="pmore" data-id="${id}">${ic('ellipsis')}</button>`, true) + (ch.length ? `<div class="grid">${ch.map(p => `<div class="pt" data-act="go" data-r="pl:${p.id}">${collageOf(p)}<b>${esc(p.name)}</b><small>${plSongs(p).length} ${t('songsN')}</small><button class="ib glass dots" data-act="pmore" data-id="${p.id}">${ic('ellipsis')}</button></div>`).join('')}</div>` : emptyHTML('folder', t('noPl')));
+  el.innerHTML = head(f.name, `<button class="ib glass" data-act="pmore" data-id="${id}" aria-label="More">${ic('ellipsis')}</button>`, true) + (ch.length ? `<div class="grid">${ch.map(p => `<div class="pltile" data-act="go" data-r="pl:${p.id}">${collageOf(p)}<b>${esc(p.name)}</b><small>${plSongs(p).length} ${t('songsN')}</small><button class="ib glass dots" data-act="pmore" data-id="${p.id}" aria-label="More">${ic('ellipsis')}</button></div>`).join('')}</div>` : emptyHTML('folder', t('noPl')));
 }
 function plMenu(p) {
   const folders = playlists.filter(x => x.folder && x.id !== p.id);
@@ -1093,7 +1165,7 @@ document.addEventListener('click', async e => {
     case 'go': a.closest('#sidebar, #ptab') ? go(d.r) : nav(d.r); break;
     case 'back': back(); break;
     case 'play': { const l = S.lists[d.l]; if (l) { if (cur() && l[+d.i].id === cur().id) toggle(); else play(l, +d.i); } break; }
-    case 'more': openTrackMenu(a, rect.left - 200, rect.bottom + 4); break;
+    case 'more': openTrackMenu(a, rect.left - 220, rect.bottom + 4); break;
     case 'playall': { const l = S.lists[d.l]; if (l && l.length) { P.shuffle = !!d.sh; play(d.sh ? shuf(l) : l, 0); } break; }
     case 'mode': S.mode = d.m; applyMode(); break;
     case 'tplay': playLib(false); break;
@@ -1103,11 +1175,17 @@ document.addEventListener('click', async e => {
     case 'col': S.col[d.id] = !S.col[d.id]; saveAll(); renderSidebar(); break;
     case 'edit': S.edit = !S.edit; renderSidebar(); break;
     case 'unpin': pins.splice(+d.i, 1); saveAll(); renderSidebar(); break;
-    case 'name': { const n = await ask(t('yourName'), t('name'), uname); if (n !== null) { uname = n; LS.set('name', n); renderSidebar(); if (S.route === 'home') render(); } break; }
+    case 'name': { const n = await ask(t('yourName'), t('name'), uname, undefined, true); if (n !== null) { uname = n; LS.set('name', n); renderSidebar(); if (S.route === 'home') render(); } break; }
     case 'sclr': S.q = ''; { const i = $('#q'); if (i) { i.value = ''; i.blur(); } } doSearch(); break;
     case 'rmh': shist = shist.filter(x => x !== d.q); LS.set('shist', shist); doSearch(); break;
     case 'account': openAccount(); break;
-    case 'seg': S.src = d.s; if (d.s !== 'lib') LS.set('src', d.s); if (d.s !== 'lib') S.on = d.s; if ($('.pseg')) { render(); break; } $$('.seg button').forEach(b => b.classList.toggle('on', b === a)); doSearch(); break;
+    case 'seg':
+      S.src = d.s;
+      if (d.s !== 'lib') { LS.set('src', d.s); S.on = d.s; }
+      if (document.body.classList.contains('phone')) { render(); break; }
+      $$('.seg button').forEach(b => b.classList.toggle('on', b === a));
+      doSearch();
+      break;
     case 'cat': S.q = d.q; { const i = $('#q'); if (i) i.value = d.q; } doSearch(); break;
     case 'clrh': shist = []; LS.set('shist', shist); render(); break;
     case 'settings': openSettings(); break;
@@ -1126,10 +1204,12 @@ $('#file').addEventListener('change', e => { importFiles(e.target.files); e.targ
 ['dragenter', 'dragover'].forEach(n => addEventListener(n, e => { e.preventDefault(); document.body.classList.add('dragover'); }));
 ['dragleave', 'drop'].forEach(n => addEventListener(n, e => { e.preventDefault(); if (n === 'drop' || e.target === document.documentElement) document.body.classList.remove('dragover'); if (n === 'drop') importFiles(e.dataTransfer.files); }));
 $('#scrim').addEventListener('click', () => setSB(false));
-// Liquid Glass: ポインタに追従するハイライト
 document.addEventListener('pointermove', e => {
   const g = e.target.closest && e.target.closest('.glass'); if (!g) return;
-  const r = g.getBoundingClientRect(); g.style.setProperty('--mx', ((e.clientX - r.left) / r.width * 100) + '%'); g.style.setProperty('--my', ((e.clientY - r.top) / r.height * 100) + '%'); g.classList.add('lit');
+  const r = g.getBoundingClientRect(); if (!r.width || !r.height) return;
+  g.style.setProperty('--mx', ((e.clientX - r.left) / r.width * 100) + '%');
+  g.style.setProperty('--my', ((e.clientY - r.top) / r.height * 100) + '%');
+  g.classList.add('lit');
 });
 document.addEventListener('pointerout', e => { const g = e.target.closest && e.target.closest('.glass'); if (g && !g.contains(e.relatedTarget)) g.classList.remove('lit'); });
 $('#sbopen').innerHTML = ic('sidebar');
@@ -1137,7 +1217,7 @@ $('#sbopen').innerHTML = ic('sidebar');
 /* ============ 上部タブバー + Liquid Glassレンズ(スプリング物理) ============ */
 const TABS = [['home', 'home'], ['new', 'new'], ['radio', 'radio'], ['lib', 'library'], ['pls', 'playlists']];
 const TABROUTE = { home: 'home', new: 'new', radio: 'radio', lib: 'songs', pls: 'playlists', search: 'search' };
-const LIBR = ['library', 'recent', 'top', 'artists', 'albums', 'songs', 'uploads', 'lalbum', 'lartist'];
+const LIBR = ['library', 'recent', 'history', 'top', 'artists', 'albums', 'songs', 'uploads', 'lalbum', 'lartist'];
 const PLR = ['playlists', 'fav', 'pl', 'folder'];
 const tabOf = r => { const k = r.split(':')[0]; if (['home', 'new', 'radio', 'search'].includes(k)) return k; if (LIBR.includes(k)) return 'lib'; if (PLR.includes(k)) return 'pls'; return null; };
 function playLib(sh) {
@@ -1155,7 +1235,7 @@ function buildTop() {
 const pX = new Spr(0, 300, 21), pW = new Spr(80, 300, 22), pS = new Spr(1, 420, 17, .002, .02),
   lX = new Spr(0, 520, 34), lS = new Spr(.8, 380, 15, .002, .02), lO = new Spr(0, 520, 50, .01, .05);
 const SPR = [pX, pW, pS, lX, lS, lO];
-let LW = 100, lensOn = false, hov = null, placed = false, raf = 0, lastT = 0, cloneEl = null, guard = false;
+let LW = 100, lensOn = false, hov = null, placed = false, raf = 0, lastT = 0, cloneEl = null, guard = false, topGlass = null;
 const gTabs = () => $('#topbar .tbtabs');
 function kick() { if (!raf) { lastT = performance.now(); raf = requestAnimationFrame(loop); } }
 function loop(ts) {
@@ -1167,12 +1247,10 @@ function loop(ts) {
 function draw() {
   const root = gTabs(); if (!root) return;
   const real = $('.tbreal', root), pill = $('.tbpill', real), lens = $('.tblens', root);
-  // 選択楕円: 速度で横に伸び縦に潰れる(スクイッシュ)
   const st = Math.min(.3, Math.abs(pX.v) / 2400);
   pill.style.width = pW.x + 'px';
   pill.style.transform = `translateX(${pX.x}px) scale(${((1 + st) * pS.x).toFixed(4)},${((1 - st * .45) * pS.x).toFixed(4)})`;
   if (cloneEl && lO.x > .01) {
-    // レンズ: 速度で伸縮し、縁の屈折(色収差)も速度で強まる
     const ls = Math.min(.4, Math.abs(lX.v) / 1500);
     const sx = lS.x * (1 + ls), sy = lS.x * (1 - ls * .5), left = lX.x - LW / 2;
     lens.style.opacity = Math.min(1, lO.x);
@@ -1181,12 +1259,12 @@ function draw() {
     cloneEl.style.left = (-left).toFixed(2) + 'px';
     const cp = $('.tbpill', cloneEl); cp.style.width = pill.style.width; cp.style.transform = pill.style.transform;
     const off = (.5 + ls * 7).toFixed(2);
-    cloneEl.style.filter = `drop-shadow(${-off}px 0 0 rgba(255,60,120,.45)) drop-shadow(${off}px 0 0 rgba(60,170,255,.45))`;
-    // レンズの下の本物のタブを穴あきマスクで消し、二重表示を防ぐ
+    cloneEl.style.filter = `drop-shadow(${-off}px 0 0 rgba(255,60,120,.42)) drop-shadow(${off}px 0 0 rgba(60,170,255,.42))`;
     const hw = LW * sx * Math.min(1, lO.x * 1.4), a = lX.x - hw / 2, b = lX.x + hw / 2;
     real.style.webkitMaskImage = real.style.maskImage = `linear-gradient(90deg,#000 ${a - 4}px,transparent ${a + 1}px,transparent ${b - 1}px,#000 ${b + 4}px)`;
   } else if (cloneEl && lO.t === 0) {
     lens.style.opacity = 0; real.style.webkitMaskImage = real.style.maskImage = ''; cloneEl.remove(); cloneEl = null; root.classList.remove('lensing');
+    if (topGlass) topGlass.update({ hidden: true });
   }
 }
 function renderTop() {
@@ -1206,7 +1284,7 @@ function applyMode(init) {
   const tabs = S.mode === 'tabs';
   document.body.classList.toggle('tabs', tabs);
   if (tabs) setSB(false); else setSB(init ? innerWidth > 1000 : true);
-  LS.set('mode', S.mode); placed = false; renderTop(); renderSidebar(); rfKick(1000); rfSizes();
+  LS.set('mode', S.mode); placed = false; renderTop(); renderSidebar(); rfKick(900);
   requestAnimationFrame(() => requestAnimationFrame(() => { placed = false; renderTop(); }));
 }
 addEventListener('resize', () => { placed = false; renderTop(); });
@@ -1216,10 +1294,14 @@ function openLens(pid, x) {
   lensOn = true; root.classList.add('lensing'); hov = act.dataset.tab; LW = act.offsetWidth + 28; lens.style.width = LW + 'px';
   if (cloneEl) cloneEl.remove();
   cloneEl = real.cloneNode(true); cloneEl.removeAttribute('style'); cloneEl.classList.add('lensc'); cloneEl.style.width = real.offsetWidth + 'px';
-  $('.lensv', lens).prepend(cloneEl);
-  if (glassOn() && $('#rfdefs')) { const lh = lens.offsetHeight; try { const nid = rfFilter({ id: 'rfl', w: Math.round(LW), h: lh, B: Math.min(lh * .3, 17), k: .9 * ST.refr }); $('.lensv', lens).style.filter = 'url(#' + nid + ')'; const o = document.getElementById(lensFid); if (o) o.remove(); lensFid = nid; } catch {} } else $('.lensv', lens).style.filter = '';
+  const lv = $('.lensv', lens); lv.prepend(cloneEl);
+  if (glassOn()) {
+    const opts = { hidden: false, refraction: 16 * ST.refr, bezel: .72, curvature: 3.5, ior: 1.5, chroma: .14, specular: .78, specularWidth: 2, saturate: 1.35 };
+    if (!topGlass) topGlass = createGlass(lv, { fit: true, ...opts });
+    else topGlass.update(opts);
+  } else if (topGlass) topGlass.update({ hidden: true });
   lX.x = lX.t = act.offsetLeft + act.offsetWidth / 2; lX.v = 0;
-  lS.x = .8; lS.v = 0; lS.t = 1.32; lO.x = .02; lO.t = 1; pS.t = 1;
+  lS.x = .8; lS.v = 0; lS.t = 1.3; lO.x = .02; lO.t = 1; pS.t = 1;
   try { $('#topbar').setPointerCapture(pid); } catch {}
   if (navigator.vibrate) navigator.vibrate(10);
   moveLens(x);
@@ -1238,8 +1320,8 @@ function moveLens(x) {
 function closeLens() {
   lensOn = false; guard = true; setTimeout(() => guard = false, 140);
   const b = $$('.tbreal .tbt', gTabs()).find(b => b.dataset.tab === hov);
-  if (b) lX.t = b.offsetLeft + b.offsetWidth / 2;      // 楕円へ吸い込まれるように戻る
-  lS.t = 1; setTimeout(() => { lO.t = 0; kick(); }, 120);
+  if (b) lX.t = b.offsetLeft + b.offsetWidth / 2;
+  lS.t = 1; setTimeout(() => { lO.t = 0; kick(); }, 110);
   if (hov && hov !== S.tab) go(TABROUTE[hov]); else renderTop();
   kick();
 }
@@ -1247,60 +1329,76 @@ function closeLens() {
   const tp = $('#topbar'); let timer = null, start = null, pid = null, curX = 0;
   tp.addEventListener('click', e => {
     const b = e.target.closest('[data-tab]'); if (!b || guard || lensOn) return;
-    go(TABROUTE[b.dataset.tab]);
+    const target = TABROUTE[b.dataset.tab];
+    if (S.route === target && !np.classList.contains('open')) { main.scrollTo({ top: 0, behavior: 'smooth' }); return; }
+    go(target);
   });
   tp.addEventListener('contextmenu', e => e.preventDefault());
   tp.addEventListener('pointerdown', e => {
     const b = e.target.closest('.tbreal .tbt.on'); if (!b || lensOn) return;
     start = { x: e.clientX, y: e.clientY }; curX = e.clientX; pid = e.pointerId;
-    pS.t = 1.1; kick();
-    timer = setTimeout(() => { if (start) openLens(pid, curX); }, 220);
+    pS.t = 1.08; kick();
+    timer = setTimeout(() => { if (start) openLens(pid, curX); }, 180);
   });
   tp.addEventListener('pointermove', e => {
     curX = e.clientX; if (!start) return;
     if (lensOn) return moveLens(e.clientX);
-    if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > 10) { clearTimeout(timer); start = null; pS.t = 1; kick(); }
+    const dx = Math.abs(e.clientX - start.x), dy = Math.abs(e.clientY - start.y);
+    if (dy > 12) { clearTimeout(timer); start = null; pS.t = 1; kick(); return; }
+    if (dx > 8 && dx > dy) { clearTimeout(timer); openLens(pid, e.clientX); }
   });
   const end = () => { clearTimeout(timer); pS.t = 1; if (lensOn) closeLens(); start = null; kick(); };
   tp.addEventListener('pointerup', end); tp.addEventListener('pointercancel', end);
 })();
 
-/* ============ 設定(外観・アクセント・Liquid Glass調整) ============ */
+/* ============ 設定 (外観・アクセント・Liquid Glass調整) ============ */
 const DEF = { ap: 'auto', acc: '#fa2d48', refr: 1, blur: 1.2, lg: .5, bold: 0, rp: 0, rm: 0, fs: 1, auto: 0, resume: 1 };
 const ST = Object.assign({}, DEF, LS.get('set', {}));
 const ACCS = ['#fa2d48', '#ff375f', '#ff9f0a', '#0a84ff', '#bf5af2', '#30d158'];
-const mqOrig = new WeakMap(); let rfDeb = 0;
+const mqOrig = new WeakMap();
+const effDark = () => ST.ap === 'dark' || (ST.ap === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
+
 function applyAppearance(mode) {
-  // prefers-color-scheme:dark のメディアルールを書き換えて、自動/ライト/ダークを強制
   for (const sheet of document.styleSheets) {
     let rules; try { rules = sheet.cssRules; } catch { continue; }
     for (const r of rules) {
       if (r.type !== CSSRule.MEDIA_RULE) continue;
       if (!mqOrig.has(r)) mqOrig.set(r, r.media.mediaText);
-      const o = mqOrig.get(r); if (!/prefers-color-scheme:\s*dark/.test(o)) continue;
-      r.media.mediaText = mode === 'dark' ? 'all' : mode === 'light' ? 'not all' : o;
+      const o = mqOrig.get(r);
+      if (/prefers-color-scheme:\s*dark/.test(o)) {
+        r.media.mediaText = mode === 'dark' ? 'all' : mode === 'light' ? 'not all' : o;
+      } else if (/prefers-color-scheme:\s*light/.test(o)) {
+        r.media.mediaText = mode === 'light' ? 'all' : mode === 'dark' ? 'not all' : o;
+      }
     }
   }
+  const dk = mode === 'dark' || (mode === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.style.colorScheme = mode === 'auto' ? '' : mode;
-  document.documentElement.classList.toggle('lt', !(mode === 'dark' || (mode === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches)));
+  document.documentElement.classList.toggle('lt', !dk);
+  document.documentElement.classList.toggle('dk', dk);
+  $$('meta[name="theme-color"]').forEach(m => m.setAttribute('content', dk ? '#000000' : '#ffffff'));
 }
 function applySettings(rebuild) {
   const root = document.documentElement.style;
-  root.setProperty('--acc', ST.acc); root.setProperty('--rfblur', ST.blur + 'px'); root.setProperty('--rfto', ST.lg * 2);
+  root.setProperty('--acc', ST.acc);
+  root.setProperty('--rfblur', ST.blur + 'px');
+  root.setProperty('--rfto', ST.lg * 2);
+  document.body.classList.toggle('lg-tinted', ST.blur > 2.5);
   applyAppearance(ST.ap);
-  if (rebuild) { clearTimeout(rfDeb); rfDeb = setTimeout(() => { RF.forEach(r => { r.w = 0; }); rfSizes(); }, 160); }
+  if (rebuild) updateGlassOptics();
 }
 const settingsItem = () => ({ label: ja ? '設定…' : 'Settings…', icon: 'sliders', act: openSettings });
 function applyExtra() {
   document.body.classList.toggle('bold', !!ST.bold);
-  document.body.classList.toggle('noprlx', !!ST.rp); document.body.classList.toggle('noanim', !!ST.rm); P.auto = !!ST.auto;
+  document.body.classList.toggle('noprlx', !!ST.rp);
+  document.body.classList.toggle('noanim', !!ST.rm);
+  P.auto = !!ST.auto;
   document.documentElement.style.setProperty('--rfto', ST.lg * 2);
   document.documentElement.style.setProperty('--fs', ST.fs || 1);
 }
-const effDark = () => ST.ap === 'dark' || (ST.ap === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
 const SECS = [
   [['playback', 'note', '#ff375f', ['再生', 'Playback']], ['sources', 'globe', '#0a84ff', ['音楽サービス', 'Music Services']]],
-  [['appearance', 'contrast', '#ffffff', ['外観', 'Appearance']], ['glass', 'stack', '#40c8e0', ['Liquid Glass', 'Liquid Glass']], ['display', 'sunfill', '#0a84ff', ['画面表示と文字サイズ', 'Display & Text Size']], ['access', 'access', '#0a84ff', ['アクセシビリティ', 'Accessibility']]],
+  [['appearance', 'contrast', '#8e8e93', ['外観', 'Appearance']], ['glass', 'stack', '#40c8e0', ['Liquid Glass', 'Liquid Glass']], ['display', 'sunfill', '#0a84ff', ['画面表示と文字サイズ', 'Display & Text Size']], ['access', 'access', '#0a84ff', ['アクセシビリティ', 'Accessibility']]],
   [['library', 'ptlib', '#ff9f0a', ['ライブラリ', 'Library']], ['log', 'infoc', '#ff453a', ['ログ', 'Logs']], ['about', 'gear', '#aeaeb2', ['情報', 'About']]],
 ];
 function openAccount() {
@@ -1309,7 +1407,7 @@ function openAccount() {
   const close = () => { el.classList.remove('show'); setTimeout(() => el.remove(), 420); };
   const row = (l, ic2, act, chev) => `<button class="arow" data-a="${act}">${ic2 ? `<span class="ai">${ic(ic2)}</span>` : ''}<span>${l}</span>${chev ? `<b>${ic('chevr')}</b>` : ''}</button>`;
   const pill = (l, i, act) => `<button class="apill" data-a="${act}">${ic(i)}<span>${l}</span></button>`;
-  el.innerHTML = `<div class="ash"><div class="ahd"><span class="alogo">${ic('note')}</span><h2>${ja ? 'アカウント' : 'Account'}</h2><button class="sx glass" data-a="close" aria-label="Close">${ic('xmark')}</button></div>
+  el.innerHTML = `<div class="ash"><div class="ahd"><span class="alogo">${ic('note')}</span><h2>${ja ? 'アカウント' : 'Account'}</h2><lg-button class="sx" radius="capsule" data-a="close" aria-label="Close">${ic('xmark')}</lg-button></div>
     <div class="abody"><button class="aprof" data-a="profile"><span class="avatar">${ic('person')}</span><span><b>${esc(uname || t('name'))}</b><small>${ja ? 'プロフィール、設定' : 'Profile & settings'}</small></span><b class="chv">${ic('chevr')}</b></button>
     <button class="abig" data-a="upload">${ja ? 'ライブラリに曲を追加' : 'Add Music to Library'}</button><p class="aft">${ja ? '端末のファイルやURLから、あなたのライブラリに追加できます。' : 'Add files from your device or a URL.'}</p>
     <div class="agrp">${row(ja ? '再生履歴' : 'Play History', '', 'hist', 1)}${row(ja ? 'よく再生した項目' : 'Most Played', '', 'top', 1)}</div>
@@ -1325,12 +1423,11 @@ function openAccount() {
     else if (a === 'upload') { $('#file').click(); }
     else if (a === 'url') { close(); addUrlFlow(); }
     else if (a === 'share') doShare('Music', ja ? '音楽プレイヤーPWA' : 'Music PWA', location.href.split('#')[0]);
-    else if (a === 'hist') { close(); go('top'); }
+    else if (a === 'hist') { close(); go('history'); }
     else if (a === 'top') { close(); go('top'); }
     else if (a === 'fav') { close(); go('fav'); }
   };
 }
-/* バックアップ読み込み時の検証: 想定外の型・値は捨て、既知のフィールドだけを取り込む */
 function cleanBackup(j) {
   if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
   const str = (v, n = 200) => typeof v === 'string' ? v.slice(0, n) : '';
@@ -1354,7 +1451,7 @@ function cleanBackup(j) {
   });
   if (Array.isArray(j.fav)) out.fav = ids(j.fav);
   if (Array.isArray(j.recent)) out.recent = j.recent.filter(m => m && typeof m === 'object' && typeof m.id === 'string').slice(0, 60).map(m => m.local ? { id: str(m.id, 300), local: 1 } : trk(m));
-  if (j.cnt && typeof j.cnt === 'object' && !Array.isArray(j.cnt)) out.cnt = Object.fromEntries(Object.entries(j.cnt).filter(([k, v]) => typeof v === 'number' && Number.isFinite(v)).slice(0, 5000));
+  if (j.cnt && typeof j.cnt === 'object' && !Array.isArray(j.cnt)) out.cnt = Object.fromEntries(Object.entries(j.cnt).filter(([, v]) => typeof v === 'number' && Number.isFinite(v)).slice(0, 5000));
   if (Array.isArray(j.pins)) out.pins = j.pins.filter(p => p && typeof p.r === 'string').slice(0, 200).map(p => ({ r: str(p.r, 200), name: str(p.name, 200) }));
   if (typeof j.name === 'string') out.name = j.name.slice(0, 30);
   if (j.set && typeof j.set === 'object' && !Array.isArray(j.set)) {
@@ -1373,7 +1470,7 @@ function cleanBackup(j) {
 function openSettings(start) {
   let el = $('#settings'); if (el) el.remove();
   el = document.createElement('div'); el.id = 'settings'; document.body.appendChild(el);
-  let sec = start || 'playback', q = '', det = false;
+  let sec = start || 'playback', q = '', det = !!start;
   const L = a => a[ja ? 0 : 1];
   const tg = (k, on) => `<lg-switch data-tg="${k}"${on ? ' checked' : ''}></lg-switch>`;
   const row = (l, r, extra = '') => `<div class="srw" ${extra}><span>${l}</span><em>${r || ''}</em>${extra.includes('data-') ? `<b>${ic('chevr')}</b>` : ''}</div>`;
@@ -1385,15 +1482,15 @@ function openSettings(start) {
   const C = {
     profile: () => grp('', `<div class="srw"><span>${ja ? '名前' : 'Name'}</span><input class="sin2" id="nmin" value="${esc(uname)}" placeholder="${t('name')}" maxlength="30"></div>`, ja ? 'ホームの「あなたのステーション」などに表示されます。' : 'Shown in your station name on Home.'),
     playback: () => grp('', trow(ja ? '自動再生' : 'Autoplay', 'auto', ST.auto) + trow(ja ? '再生位置を記憶' : 'Remember Playback', 'resume', ST.resume), ja ? '自動再生をオンにすると、キューが終わったあと同じアーティストの曲が続けて再生されます。' : 'When the queue ends, similar songs keep playing.')
-      + grp(ja ? '再生速度' : 'Playback Speed', `<lg-segmented value="${au.playbackRate}">${RT.map(r => `<button type="button" value="${r}" data-do="rate:${r}">${r}×</button>`).join('')}</lg-segmented>`)
-      + grp(ja ? 'スリープタイマー' : 'Sleep Timer', [15, 30, 45, 60].map(m => btn(m + (ja ? '分' : ' min'), 'sleep:' + m)).join('') + btn(ja ? 'この曲の終わりまで' : 'End of Track', 'sleep:end') + btn(ja ? 'オフ' : 'Off', 'sleep:0')),
+      + grp(ja ? '再生速度' : 'Playback Speed', `<lg-segmented data-seg="rate" value="${au.playbackRate}">${RT.map(r => `<button type="button" value="${r}">${r}×</button>`).join('')}</lg-segmented>`)
+      + grp(ja ? 'スリープタイマー' : 'Sleep Timer', [15, 30, 45, 60].map(m => ck(m + (ja ? '分' : ' min'), 'sleep:' + m, S.sleepMode === m)).join('') + ck(ja ? 'この曲の終わりまで' : 'End of Track', 'sleep:end', S.sleepMode === 'end') + ck(ja ? 'オフ' : 'Off', 'sleep:0', !S.sleepMode)),
     sources: () => grp(ja ? '検索の既定ソース' : 'Default Search Source', [['youtube', 'YouTube', ja ? '優先・動画から再生' : 'Preferred'], ['audius', 'Audius', ja ? 'フル再生・無料' : 'Full tracks'], ['archive', 'Internet Archive', ja ? 'フル再生' : 'Full tracks'], ['commons', 'Wikimedia Commons', ja ? 'フル再生' : 'Full tracks'], ['jamendo', 'Jamendo', 'client_id'], ['itunes', 'iTunes', ja ? '30秒プレビュー' : '30s previews'], ['lib', t('library'), '']].map(([k, n, d]) => `<div class="srw act" data-do="src:${k}"><span>${n}${d ? `<small> ${d}</small>` : ''}</span>${S.src === k ? `<b class="ckm">${ic('check')}</b>` : ''}</div>`).join(''))
       + grp('YouTube Data API v3', `<div class="srw act" data-do="ytkey"><span>${ja ? 'APIキー' : 'API Key'}</span><em>${ytKey() ? '••••' + ytKey().slice(-4) : (ja ? '未設定' : 'Not set')}</em><b>${ic('chevr')}</b></div>` + (ytKey() ? btn(ja ? 'APIキーを削除' : 'Remove API Key', 'ytclr', 1) : ''), ja ? 'キーを入力すると、YouTubeの検索はAPIを優先して使います(失敗時は公開サーバーに自動で切り替え)。未入力の場合は従来どおり公開サーバーで検索します。音声の再生は、どちらの場合も公開サーバー経由です。キーはこの端末にのみ保存されます。' : 'With a key, YouTube search uses the API first and falls back to public servers. Playback always goes through public servers. The key stays on this device.')
       + grp('Jamendo', `<div class="srw act" data-do="jam"><span>client_id</span><em>${jamKey() ? (ja ? '設定済み' : 'Set') : (ja ? '未設定' : 'Not set')}</em><b>${ic('chevr')}</b></div>`, ja ? 'developer.jamendo.com で無料のclient_idを取得できます。' : 'Get a free client_id at developer.jamendo.com.'),
     appearance: () => {
       const lnk = (l, v, a) => `<div class="srw act" data-do="${a}"><span>${l}</span>${v ? `<em>${v}</em>` : ''}<b>${ic('chevr')}</b></div>`;
       const apo = k => { const on = ST.ap === 'auto' ? (effDark() === (k === 'dark')) : ST.ap === k; return `<button type="button" data-ap="${k}" class="apo"><span class="pv ${k}"><b>9:41</b><i></i><i></i></span><span class="apl">${k === 'light' ? (ja ? 'ライト' : 'Light') : (ja ? 'ダーク' : 'Dark')}</span><span class="rd${on ? ' on' : ''}">${on ? ic('check') : ''}</span></button>`; };
-      const lgv = ST.blur <= 2.5 ? (ja ? 'よりクリア' : 'Clear') : (ja ? '色合い調整' : 'Tinted');
+      const lgv = ST.blur <= 2.5 ? (ja ? 'クリア' : 'Clear') : (ja ? '色合い調整' : 'Tinted');
       return `<div class="sgh">${ja ? '外観モード' : 'Appearance'}</div>`
         + `<div class="sgp apc"><div class="apr">${apo('light')}${apo('dark')}</div>${trow(ja ? '自動' : 'Automatic', 'auto2', ST.ap === 'auto')}</div>`
         + `<p class="sft">${ja ? '“自動” では、日の出または日の入に基づいてライトとダークが切り替わります。' : 'Automatic switches between light and dark based on sunrise and sunset.'}</p>`
@@ -1405,7 +1502,8 @@ function openSettings(start) {
         + `<p class="sft"><button type="button" class="lnkb" data-do="go:access">${ja ? '“アクセシビリティ” でさらに表示…' : 'More in Accessibility…'}</button></p>`
         + grp(ja ? 'アクセントカラー' : 'Accent Color', `<div class="swp">${ACCS.map(c => `<button data-acc="${c}" style="background:${c}" class="${ST.acc === c ? 'on' : ''}" aria-label="${c}"></button>`).join('')}</div>`);
     },
-    glass: () => `<div class="lgpv"><div class="lgim"><div class="lgbar"><lg-button class="lgc" aria-label="${ja ? '並び替え' : 'Sort'}">${ic('sort')}</lg-button><lg-panel class="lgs"><span class="lgsi">${ic('search')}<small>${ja ? '検索' : 'Search'}</small></span></lg-panel></div></div><div class="lgtx"><h3>${ja ? 'ようこそ Apple Park へ' : 'Welcome to Apple Park'}</h3><p>${ja ? 'カリフォルニア州クパティーノ' : 'Cupertino, California'}</p></div></div>`
+    glass: () => `<div class="lgpv"><div class="lgim" data-lg-backdrop="img"><img class="lgbgimg" src="img/apple-park.jpg" alt=""><div class="lgbar"><lg-button class="lgc" radius="capsule" blur="${ST.blur}" refraction="${Math.round(14 * ST.refr)}" aria-label="${ja ? '並び替え' : 'Sort'}">${ic('sort')}</lg-button><lg-panel class="lgs" radius="capsule" blur="${ST.blur}" refraction="${Math.round(20 * ST.refr)}"><span class="lgsi">${ic('search')}<small>${ja ? '検索' : 'Search'}</small></span></lg-panel></div></div><div class="lgtx"><h3>${ja ? 'ようこそ Apple Park へ' : 'Welcome to Apple Park'}</h3><p>${ja ? 'カリフォルニア州クパティーノ' : 'Cupertino, California'}</p></div></div>`
+      + `<lg-segmented class="lgmode" data-seg="lgmode" value="${ST.blur <= 2.5 ? 'clear' : 'tinted'}"><button type="button" value="clear">${ja ? 'クリア' : 'Clear'}</button><button type="button" value="tinted">${ja ? '色合い調整' : 'Tinted'}</button></lg-segmented>`
       + `<div class="sgp lgsl">${ic('glclear')}<lg-slider data-k="blur" min="0" max="8" step="0.1" value="${ST.blur}"></lg-slider>${ic('glfill')}</div>`
       + `<p class="sft">${ja ? '“クリア” を選択すると透明度が高くなり、“色合い調整” を選択すると不透明度が上がってコンテンツやコントロールのコントラストが強くなります。' : 'Clear makes the glass more transparent; Tinted adds opacity and raises contrast for content and controls.'}</p>`,
     display: () => grp(ja ? 'テキストサイズ' : 'Text Size', `<div class="srw srs"><small style="font-size:14px">A</small><lg-slider data-k="fs" min="0.85" max="1.3" step="0.05" value="${ST.fs || 1}"></lg-slider><small style="font-size:24px">A</small></div>`, ja ? 'アプリ全体の文字の大きさを調整します。' : 'Adjusts text size across the app.') + grp('', trow(ja ? '文字を太くする' : 'Bold Text', 'bold', ST.bold)),
@@ -1414,63 +1512,109 @@ function openSettings(start) {
       + grp(ja ? 'データ' : 'Data', btn(ja ? '再生履歴を消去' : 'Clear Play History', 'clrrecent', 1) + btn(ja ? '再生回数をリセット' : 'Reset Play Counts', 'clrcnt', 1) + btn(ja ? '検索履歴を消去' : 'Clear Search History', 'clrhist', 1) + btn(ja ? 'キャッシュを消去' : 'Clear Cache', 'clrcache', 1))
       + grp(ja ? 'バックアップ' : 'Backup', btn(ja ? 'プレイリストと設定を書き出す' : 'Export Playlists & Settings', 'bkexp') + btn(ja ? 'バックアップを読み込む' : 'Import Backup', 'bkimp'), ja ? '曲のファイル本体は含まれません。プレイリスト、お気に入り、履歴、設定が対象です。' : 'Audio files are not included.'),
     log: () => grp('', `<div class="logbox" id="logbox">${DLOG.length ? esc(DLOG.slice().reverse().join('\n')) : (ja ? 'ログはまだありません' : 'No logs yet')}</div>`, ja ? '再生できないときの原因(エラーコード・接続先)が記録されます。コピーして共有できます。' : 'Records why playback failed.') + grp('', btn(ja ? 'ログをコピー' : 'Copy Logs', 'logcopy') + btn(ja ? 'ログを消去' : 'Clear Logs', 'logclr', 1)),
-    about: () => `<div class="sgp aboutc"><div class="aico">${ic('note')}</div><b>Music</b><small>iPadOS Music PWA · ${APP_VERSION}</small></div>` + grp('', row(ja ? '表示モード' : 'Display Mode', matchMedia('(display-mode: standalone)').matches ? 'PWA' : 'Browser') + row(ja ? '言語' : 'Language', ja ? '日本語' : 'English') + row(ja ? 'ガラス効果' : 'Glass', glassOn() ? (ja ? 'オン' : 'On') : (ja ? 'オフ' : 'Off'))) + `<p class="sft">${ja ? '音楽は Audius / Internet Archive / Wikimedia Commons / Jamendo / iTunes から取得します。' : 'Music comes from Audius, Internet Archive, Wikimedia Commons, Jamendo and iTunes.'}</p>`,
+    about: () => `<div class="sgp aboutc"><div class="aico">${ic('note')}</div><b>Music</b><small>iPadOS Music PWA · ${APP_VERSION}</small></div>` + grp('', row(ja ? 'バージョン' : 'Version', APP_VERSION) + row(ja ? '表示モード' : 'Display Mode', matchMedia('(display-mode: standalone)').matches ? 'PWA' : 'Browser') + row(ja ? '言語' : 'Language', ja ? '日本語' : 'English') + row(ja ? 'ガラス効果' : 'Glass', glassOn() ? (ja ? 'オン' : 'On') : (ja ? 'オフ' : 'Off'))) + `<p class="sft">${ja ? '音楽は YouTube / Audius / Internet Archive / Wikimedia Commons / Jamendo / iTunes から取得します。' : 'Music comes from YouTube, Audius, Internet Archive, Wikimedia Commons, Jamendo and iTunes.'}</p>`,
   };
   const title = id => id === 'profile' ? (ja ? 'プロフィール' : 'Profile') : L(SECS.flat().find(s => s[0] === id)[3]);
-  const DESC = {
-    playback: ['再生の動作、再生速度、スリープタイマーを管理します。', 'Playback behaviour, speed and sleep timer.'],
-    sources: ['検索と再生に使う音楽サービスと API キーを管理します。', 'Choose the music services used for search and playback, and manage API keys.'],
-    appearance: ['ライト・ダーク・自動の外観と、アクセントカラーを選択します。', 'Light, dark or automatic appearance, and an accent colour.'],
-    glass: ['ガラス効果の透明度、屈折、ぼかしを調整します。', 'Adjust the transparency, refraction and blur of the glass effect.'],
-    display: ['アプリ全体の文字の大きさと太字を調整します。', 'Adjust text size and bold text across the app.'],
-    access: ['見やすさと操作のための設定をまとめています。', 'Settings that make the app easier to see and use.'],
-    library: ['保存したデータの書き出し・読み込みと管理を行います。', 'Back up, restore and manage your library data.'],
-    log: ['再生エラーなどの詳細ログを確認できます。', 'View detailed logs, such as playback errors.'],
-    about: ['このアプリのバージョンと音楽の取得元です。', 'This app’s version and where music comes from.'],
-  };
-  const head = id => { const s = SECS.flat().find(x => x[0] === id); return s ? `<div class="shead"><span class="sico" style="--g:${s[2]}">${ic(s[1])}</span><h2>${L(s[3])}</h2><p>${L(DESC[id] || ['', ''])}</p></div>` : ''; };
   const left = () => {
-    const ql = q.toLowerCase(), g = SECS.map(gr => gr.filter(s => !ql || L(s[3]).toLowerCase().includes(ql))).filter(gr => gr.length);
-    return `<button class="sprof${sec === 'profile' ? ' on' : ''}" data-sec="profile"><span class="avatar">${ic('person')}</span><span><b>${esc(uname || t('name'))}</b><small>${ja ? 'プロフィールを編集' : 'Edit profile'}</small></span></button>`
-      + g.map(gr => `<div class="slg">${gr.map(s => `<button class="sli${sec === s[0] ? ' on' : ''}" data-sec="${s[0]}"><span class="sico" style="--g:${s[2]}">${ic(s[1])}</span><span>${L(s[3])}</span></button>`).join('')}</div>`).join('') || `<p class="sft">${ja ? '該当なし' : 'No results'}</p>`;
+    const ql = q.toLowerCase();
+    const showProf = !ql || (uname || t('name')).toLowerCase().includes(ql) || (ja ? 'プロフィール' : 'profile').includes(ql);
+    const g = SECS.map(gr => gr.filter(s => !ql || L(s[3]).toLowerCase().includes(ql))).filter(gr => gr.length);
+    if (!showProf && !g.length) return `<p class="sft">${ja ? '該当なし' : 'No results'}</p>`;
+    return (showProf ? `<button class="sprof${sec === 'profile' ? ' on' : ''}" data-sec="profile"><span class="avatar">${ic('person')}</span><span><b>${esc(uname || t('name'))}</b><small>${ja ? 'プロフィールを編集' : 'Edit profile'}</small></span></button>` : '')
+      + g.map(gr => `<div class="slg">${gr.map(s => `<button class="sli${sec === s[0] ? ' on' : ''}" data-sec="${s[0]}"><span class="sico" style="--g:${s[2]}">${ic(s[1])}</span><span>${L(s[3])}</span></button>`).join('')}</div>`).join('');
   };
-  const draw = (keep) => {
+  const draw = keep => {
     const sc = keep ? $('.srb', el)?.scrollTop : 0;
     el.className = (el.classList.contains('show') ? 'show ' : '') + (det ? 'det' : '');
-    el.innerHTML = `<div class="sw"><aside class="sl"><div class="slh"><lg-panel class="sfieldp"><label class="sfield">${ic('search')}<input id="sq" type="search" placeholder="${ja ? '検索' : 'Search'}" value="${esc(q)}" autocomplete="off">${ic('mic')}</label></lg-panel><button class="sx2 glass" data-sb="close" aria-label="Close">${ic('xmark')}</button></div><div class="slb">${left()}</div></aside>
-      <section class="sr"><div class="sbar"><lg-button class="sback" data-sb="back" aria-label="Back">${ic('chevl')}</lg-button><h1>${title(sec)}</h1><lg-button class="sx" data-sb="close" aria-label="Close">${ic('xmark')}</lg-button></div><div class="srb sbody${sec === 'about' ? ' hd' : ''}">${sec === 'about' ? head(sec) : ''}${C[sec]()}</div></section></div>`;
+    el.innerHTML = `<div class="sw"><aside class="sl"><div class="slh"><lg-panel class="sfieldp" radius="capsule" blur="3"><label class="sfield">${ic('search')}<input id="sq" type="search" placeholder="${ja ? '検索' : 'Search'}" value="${esc(q)}" autocomplete="off">${ic('mic')}</label></lg-panel><lg-button class="sx2" radius="capsule" data-sb="close" aria-label="Close">${ic('xmark')}</lg-button></div><div class="slb">${left()}</div></aside>
+      <section class="sr"><div class="sbar"><lg-button class="sback" radius="capsule" data-sb="back" aria-label="Back">${ic('chevl')}</lg-button><h1>${title(sec)}</h1><lg-button class="sx" radius="capsule" data-sb="close" aria-label="Close">${ic('xmark')}</lg-button></div><div class="srb sbody">${C[sec]()}</div></section></div>`;
     if (keep && sc) $('.srb', el).scrollTop = sc;
     if (q) { const i = $('#sq', el); i.focus(); i.setSelectionRange(q.length, q.length); }
   };
-  const paint = r => { const mn = +r.min, mx = +r.max; r.style.setProperty('--p', ((+r.value - mn) / (mx - mn) * 100) + '%'); };
+  const syncGlassPreview = () => {
+    const p = $('.lgs', el), b = $('.lgc', el), seg = $('[data-seg=lgmode]', el);
+    p?.setOptics?.({ blur: ST.blur, refraction: Math.round(20 * ST.refr) });
+    b?.setOptics?.({ blur: ST.blur, refraction: Math.round(14 * ST.refr) });
+    if (seg) {
+      const want = ST.blur <= 2.5 ? 'clear' : 'tinted';
+      if (seg.value !== want) seg.value = want;
+    }
+  };
   draw(); requestAnimationFrame(() => el.classList.add('show'));
   const close = () => { el.classList.remove('show'); setTimeout(() => el.remove(), 380); };
-  const save = () => { LS.set('set', ST); applySettings(); applyExtra(); };
+  const save = (rebuild) => { LS.set('set', ST); applySettings(rebuild); applyExtra(); };
   el.addEventListener('input', e => {
     const r = e.target.closest('lg-slider[data-k]');
-    if (r) { ST[r.dataset.k] = +e.target.value; LS.set('set', ST); applySettings(r.dataset.k === 'refr'); applyExtra(); return; }
+    if (r) {
+      ST[r.dataset.k] = +e.target.value;
+      LS.set('set', ST);
+      applySettings(r.dataset.k === 'refr' || r.dataset.k === 'blur');
+      applyExtra();
+      if (r.dataset.k === 'blur') syncGlassPreview();
+      return;
+    }
     if (e.target.id === 'nmin') { uname = e.target.value; LS.set('name', uname); const b = $('.sprof b', el); if (b) b.textContent = uname || t('name'); renderSidebar(); return; }
     if (e.target.id === 'sq') { q = e.target.value; $('.slb', el).innerHTML = left(); }
   });
   el.addEventListener('change', e => {
+    const seg = e.target.closest?.('lg-segmented[data-seg]');
+    if (seg) {
+      const val = e.detail?.value ?? seg.value;
+      if (seg.dataset.seg === 'rate') {
+        const r = +val; au.defaultPlaybackRate = r; au.playbackRate = r; au.preservesPitch = true;
+      } else if (seg.dataset.seg === 'lgmode') {
+        ST.blur = val === 'clear' ? 1.2 : 5.2;
+        const sl = $('lg-slider[data-k=blur]', el);
+        if (sl) sl.value = ST.blur;
+        save(true);
+        syncGlassPreview();
+      }
+      return;
+    }
     const sw = e.target.closest?.('lg-switch[data-tg]'); if (!sw) return;
     const k = sw.dataset.tg, on = sw.checked;
     if (k === 'auto') { ST.auto = on ? 1 : 0; P.auto = !!ST.auto; save(); return; }
-    if (k === 'auto2') { ST.ap = on ? 'auto' : (effDark() ? 'dark' : 'light'); save(); draw(true); return; }
-    if (k === 'glass' || k === 'glassoff') { glassItem().act(); save(); draw(true); return; }
+    if (k === 'auto2') {
+      ST.ap = on ? 'auto' : (effDark() ? 'dark' : 'light');
+      save(true);
+      const isDk = effDark();
+      $$('.apo', el).forEach(b => {
+        const active = b.dataset.ap === (isDk ? 'dark' : 'light');
+        const rd = $('.rd', b);
+        if (rd) { rd.classList.toggle('on', active); rd.innerHTML = active ? ic('check') : ''; }
+      });
+      return;
+    }
+    if (k === 'glass' || k === 'glassoff') {
+      const wantOn = k === 'glass' ? on : !on;
+      if (wantOn !== glassOn()) glassItem().act();
+      const sib = $(`lg-switch[data-tg=${k === 'glass' ? 'glassoff' : 'glass'}]`, el);
+      if (sib) sib.checked = k === 'glass' ? !wantOn : wantOn;
+      save(true);
+      return;
+    }
     ST[k] = on ? 1 : 0; save(); applyExtra();
   });
   el.addEventListener('click', async e => {
     const t0 = e.target;
     const sb = t0.closest('[data-sb]'); if (sb) { if (sb.dataset.sb === 'back') { det = false; draw(); } else close(); return; }
     const sc = t0.closest('[data-sec]'); if (sc) { sec = sc.dataset.sec; det = true; draw(); return; }
-    const ap = t0.closest('[data-ap]'); if (ap) { ST.ap = ap.dataset.ap; save(); draw(true); return; }
+    const ap = t0.closest('[data-ap]'); if (ap) { ST.ap = ap.dataset.ap; save(true); draw(true); return; }
     const ac = t0.closest('[data-acc]'); if (ac) { ST.acc = ac.dataset.acc; save(); draw(true); return; }
     const d = t0.closest('[data-do]'); if (!d) return; const [a, v] = d.dataset.do.split(':');
     if (a === 'go') { det = true; sec = v; draw(); return; }
-    if (a === 'rate') { const r = +v; au.defaultPlaybackRate = r; au.playbackRate = r; au.preservesPitch = true; }
-    else if (a === 'sleep') { if (v === 'end') { clearTimeout(sleepT); S.sleepEnd = true; toast(ja ? 'この曲の終わりで停止' : 'Stops at end of track'); } else setSleep(+v * 60); }
-    else if (a === 'src') { S.src = v; LS.set('src', v); if (v !== 'lib') S.on = v; }
+    if (a === 'sleep') {
+      if (v === 'end') { clearTimeout(sleepT); S.sleepEnd = true; S.sleepMode = 'end'; toast(ja ? 'この曲の終わりで停止' : 'Stops at end of track'); }
+      else { const mins = +v; S.sleepMode = mins; setSleep(mins * 60); }
+      $$('.srw[data-do^="sleep:"]', el).forEach(rowEl => {
+        const on = rowEl.dataset.do === `sleep:${v}`;
+        let ckm = $('.ckm', rowEl);
+        if (on && !ckm) rowEl.insertAdjacentHTML('beforeend', `<b class="ckm">${ic('check')}</b>`);
+        else if (!on && ckm) ckm.remove();
+      });
+      return;
+    }
+    if (a === 'src') { S.src = v; LS.set('src', v); if (v !== 'lib') S.on = v; }
     else if (a === 'ytkey') { const k = await ask('YouTube Data API v3', ja ? 'APIキー(AIza…)' : 'API key (AIza…)', ytKey()); if (k) LS.set('ytkey', k.trim()); }
     else if (a === 'ytclr') { LS.set('ytkey', ''); toast(ja ? '削除しました' : 'Removed'); }
     else if (a === 'jam') { const k = await ask('Jamendo client_id', 'client_id', jamKey()); if (k) LS.set('jamendo', k); }
@@ -1486,7 +1630,7 @@ function openSettings(start) {
     }
     else if (a === 'bkimp') {
       const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'application/json,.json';
-      inp.onchange = async () => { try { const j = cleanBackup(JSON.parse(await inp.files[0].text())); if (!j) throw 0; if (j.pl) playlists = j.pl; if (j.fav) favs = new Set(j.fav); if (j.recent) recent = j.recent; if (j.cnt) cnt = j.cnt; if (j.pins) pins = j.pins; if (j.name != null) { uname = j.name; LS.set('name', uname); } if (j.set) { Object.assign(ST, j.set); LS.set('set', ST); applySettings(); applyExtra(); } for (const s of j.songs || []) if (!lib.has(s.id)) { s.added = s.added || Date.now(); lib.set(s.id, s); await idb.put(s); } saveAll(); LS.set('cnt', cnt); renderSidebar(); render(); toast(ja ? '読み込みました' : 'Imported'); } catch { toast(t('err')); } };
+      inp.onchange = async () => { try { const j = cleanBackup(JSON.parse(await inp.files[0].text())); if (!j) throw 0; if (j.pl) playlists = j.pl; if (j.fav) favs = new Set(j.fav); if (j.recent) recent = j.recent; if (j.cnt) cnt = j.cnt; if (j.pins) pins = j.pins; if (j.name != null) { uname = j.name; LS.set('name', uname); } if (j.set) { Object.assign(ST, j.set); LS.set('set', ST); applySettings(true); applyExtra(); } for (const s of j.songs || []) if (!lib.has(s.id)) { s.added = s.added || Date.now(); lib.set(s.id, s); await idb.put(s); } saveAll(); LS.set('cnt', cnt); renderSidebar(); render(); toast(ja ? '読み込みました' : 'Imported'); } catch { toast(t('err')); } };
       inp.click();
     }
     else if (a === 'clrcache') { try { for (const k of await caches.keys()) await caches.delete(k); } catch {} toast(ja ? 'キャッシュを消去しました' : 'Cache cleared'); }
@@ -1501,10 +1645,10 @@ function lyCands(tr) {
   const clean = s => (s || '').replace(/［([^］]*)］/g, '[$1]').replace(/（([^）]*)）/g, '($1)').replace(/[【\[(（][^】\])）]*(official|mv|music video|lyric|audio|ver\.?|version|full|hd|4k|公式|歌詞|フル|オリジナル|short|cover|歌ってみた)[^】\])）]*[】\])）]/gi, ' ')
     .replace(/\b(official( music)? video|official audio|lyric video|music video|M\/V|MV|full ver\.?|full version)\b/gi, ' ').replace(/\s*(feat\.?|ft\.?)\s.*$/i, ' ').replace(/[\[(【]\s*[\])】]/g, ' ').replace(/\s+/g, ' ').trim();
   const ch = (tr.artist || '').replace(/ - Topic$/i, '').replace(/\s*(VEVO|Official( Channel)?|公式チャンネル|公式|チャンネル)\s*$/gi, '').trim();
-  let t = tr.title || '', out = [];
-  const q = /[「『“"]([^」』”"]{1,60})[」』”"]/.exec(t); const pre = q ? t.slice(0, q.index).replace(/[【\[(（][^】\])）]*[】\])）]/g, '').trim() : '';
+  let t0 = tr.title || '', out = [];
+  const q = /[「『“"]([^」』”"]{1,60})[」』”"]/.exec(t0); const pre = q ? t0.slice(0, q.index).replace(/[【\[(（][^】\])）]*[】\])）]/g, '').trim() : '';
   if (q) { out.push([q[1].trim(), pre || ch]); if (pre) out.push([q[1].trim(), ch]); }
-  const c = clean(t), sp = c.split(/\s+[-–—/／|｜]\s+/);
+  const c = clean(t0), sp = c.split(/\s+[-–—/／|｜]\s+/);
   if (sp.length >= 2) { out.push([sp[1].trim(), sp[0].trim()]); out.push([sp[0].trim(), sp[1].trim()]); }
   out.push([c, ch]); out.push([c, '']);
   const seen = new Set(); return out.filter(([a, b]) => a && !seen.has(a + '|' + b) && seen.add(a + '|' + b)).slice(0, 6);
@@ -1515,25 +1659,23 @@ async function fetchLyrics(tr) {
   const pick = (arr, d) => { arr = (arr || []).filter(x => x && (x.syncedLyrics || x.plainLyrics) && (!d || !x.duration || Math.abs(x.duration - d) <= Math.max(6, d * 0.03))); if (!arr.length) return null; if (d) arr.sort((p, q) => Math.abs((p.duration || 0) - d) - Math.abs((q.duration || 0) - d)); const s = arr.filter(x => x.syncedLyrics); return s[0] || arr[0]; };
   let res = null;
   const base = [[tr.title, tr.artist]]; const cands = yt ? lyCands(tr) : base;
-  for (const [t, ar] of cands) {
-    const q = `track_name=${encodeURIComponent(t)}${ar ? '&artist_name=' + encodeURIComponent(ar) : ''}`;
+  for (const [t0, ar] of cands) {
+    const q = `track_name=${encodeURIComponent(t0)}${ar ? '&artist_name=' + encodeURIComponent(ar) : ''}`;
     if (!yt) {
       let r = await J(`https://lrclib.net/api/get?${q}${tr.album ? '&album_name=' + encodeURIComponent(tr.album) : ''}${tr.dur && tr.src !== 'itunes' ? '&duration=' + Math.round(tr.dur) : ''}`);
       if (r && (r.syncedLyrics || r.plainLyrics) && (!tr.dur || !r.duration || Math.abs(r.duration - tr.dur) <= Math.max(6, tr.dur * 0.03))) { res = r; break; }
     }
     res = pick(await J(`https://lrclib.net/api/search?${q}`), tr.dur); if (res) break;
-    res = pick(await J(`https://lrclib.net/api/search?q=${encodeURIComponent((ar ? ar + ' ' : '') + t)}`), tr.dur); if (res) break;
+    res = pick(await J(`https://lrclib.net/api/search?q=${encodeURIComponent((ar ? ar + ' ' : '') + t0)}`), tr.dur); if (res) break;
   }
   const out = res ? (() => { let sy = parseLrc(res.syncedLyrics); if (sy && tr.dur && sy[sy.length - 1].t > tr.dur + 10) sy = null; return { synced: sy, plain: res.plainLyrics || '' }; })() : null;
   lyc.set(tr.id, out); return out;
 }
-/* 歌詞: 間奏ドット / 手動スクロール中は自動追従を一時停止 */
 let lyUser = 0;
 function lyBuild() {
   const w = $('.lyw', np); if (!w || !lyLines) return;
-  const rows = $$('.lyl', w), D = au.duration || 0;
-  // 空行(♪)は間奏ドットに置き換え。先頭が遅い場合も前奏ドットを入れる
-  rows.forEach((r, k) => { if (r.textContent.trim() === '♪') { r.classList.add('lyd'); r.innerHTML = '<i></i><i></i><i></i>'; r.dataset.e = lyLines[k + 1] ? lyLines[k + 1].t : (D || lyLines[k].t + 8); } });
+  const rows2 = $$('.lyl', w), D = au.duration || 0;
+  rows2.forEach((r, k) => { if (r.textContent.trim() === '♪') { r.classList.add('lyd'); r.innerHTML = '<i></i><i></i><i></i>'; r.dataset.e = lyLines[k + 1] ? lyLines[k + 1].t : (D || lyLines[k].t + 8); } });
   if (lyLines[0] && lyLines[0].t > 6) { const d = document.createElement('div'); d.className = 'lyl lyd'; d.dataset.t = 0; d.dataset.e = lyLines[0].t; d.innerHTML = '<i></i><i></i><i></i>'; w.prepend(d); lyLines.unshift({ t: 0, x: '♪' }); }
   const p = $('.nppanel', np);
   if (!p._ly) { p._ly = 1; ['touchstart', 'wheel', 'pointerdown'].forEach(ev => p.addEventListener(ev, () => { lyUser = Date.now(); }, { passive: true })); }
@@ -1547,9 +1689,9 @@ function lyricSync(force) {
   const c = au.currentTime + .25 + lyOff(cur()); let i = -1;
   for (let k = 0; k < lyLines.length; k++) { if (lyLines[k].t <= c) i = k; else break; }
   if (i === lyIdx && !force) return; lyIdx = i;
-  const panel = $('.nppanel', np), rows = $$('.lyl', panel);
-  rows.forEach((r, k) => { r.classList.toggle('on', k === i); r.classList.toggle('past', k < i); r.style.setProperty('--d', Math.min(4, Math.abs(k - Math.max(i, 0)))); });
-  const a = rows[i]; if (a && Date.now() - lyUser > 3500) panel.scrollTo({ top: a.offsetTop - panel.clientHeight / 2 + a.offsetHeight / 2, behavior: 'smooth' });
+  const panel = $('.nppanel', np), rows2 = $$('.lyl', panel);
+  rows2.forEach((r, k) => { r.classList.toggle('on', k === i); r.classList.toggle('past', k < i); r.style.setProperty('--d', Math.min(4, Math.abs(k - Math.max(i, 0)))); });
+  const a = rows2[i]; if (a && Date.now() - lyUser > 3500) panel.scrollTo({ top: a.offsetTop - panel.clientHeight / 2 + a.offsetHeight / 2, behavior: 'smooth' });
 }
 
 /* ---- 再生デバイス表示 / クロスフェード ---- */
@@ -1570,7 +1712,6 @@ function devUI() {
   el.textContent = name;
   const i = $('.rti', np); const want = (DEVBT || DEVAP) ? (DEVAP ? 'airplay' : 'spkbt') : 'airaudio';
   if (i && i.dataset.k !== want) { i.dataset.k = want; i.innerHTML = ic(want); }
-  const m = $('#npdev2'); if (m) m.textContent = name;
 }
 try { au.addEventListener('webkitcurrentplaybacktargetiswirelesschanged', () => { DEVAP = !!au.webkitCurrentPlaybackTargetIsWireless; devUI(); }); navigator.mediaDevices && navigator.mediaDevices.addEventListener && navigator.mediaDevices.addEventListener('devicechange', devScan); } catch {}
 async function routePick() {
@@ -1590,57 +1731,56 @@ function xfTick() {
 const RATES = [.75, 1, 1.25, 1.5, 2];
 const speedItem = () => ({ label: (ja ? '再生速度: ' : 'Speed: ') + au.playbackRate + '×', icon: 'clock', sub: RATES.map(r => ({ label: r + '×' + (au.playbackRate === r ? ' ✓' : ''), icon: 'play', act: () => { au.defaultPlaybackRate = r; au.playbackRate = r; au.preservesPitch = true; toast((ja ? '再生速度 ' : 'Speed ') + r + '×'); } })) });
 let sleepT = 0;
-function fadePause() { const v = au.volume; let i = 0; const iv = setInterval(() => { i++; au.volume = Math.max(0, v * (1 - i / 30)); if (i >= 30) { clearInterval(iv); wantPlay = false; au.pause(); au.volume = v; } }, 100); }
+function fadePause() { const v = au.volume; let i = 0; const iv = setInterval(() => { i++; au.volume = Math.max(0, v * (1 - i / 30)); if (i >= 30) { clearInterval(iv); S.sleepMode = 0; wantPlay = false; au.pause(); au.volume = v; } }, 100); }
 function setSleep(sec) { clearTimeout(sleepT); S.sleepEnd = false; if (!sec) return toast(ja ? 'スリープタイマー オフ' : 'Sleep timer off'); toast((ja ? 'スリープタイマー ' : 'Sleep timer ') + Math.round(sec / 60) + (ja ? '分' : ' min')); sleepT = setTimeout(fadePause, sec * 1000); }
-const sleepItem = () => ({ label: ja ? 'スリープタイマー' : 'Sleep Timer', icon: 'clock', sub: [15, 30, 45, 60].map(m => ({ label: m + (ja ? '分' : ' min'), icon: 'clock', act: () => setSleep(m * 60) })).concat([{ label: ja ? 'この曲の終わりまで' : 'End of Track', icon: 'clock', act: () => { clearTimeout(sleepT); S.sleepEnd = true; toast(ja ? 'この曲の後に停止します' : 'Will stop after this track'); } }, { label: ja ? 'オフ' : 'Off', icon: 'xmark', act: () => setSleep(0) }]) });
+const sleepItem = () => ({ label: ja ? 'スリープタイマー' : 'Sleep Timer', icon: 'clock', sub: [15, 30, 45, 60].map(m => ({ label: m + (ja ? '分' : ' min'), icon: 'clock', act: () => { S.sleepMode = m; setSleep(m * 60); } })).concat([{ label: ja ? 'この曲の終わりまで' : 'End of Track', icon: 'clock', act: () => { clearTimeout(sleepT); S.sleepEnd = true; S.sleepMode = 'end'; toast(ja ? 'この曲の後に停止します' : 'Will stop after this track'); } }, { label: ja ? 'オフ' : 'Off', icon: 'xmark', act: () => { S.sleepMode = 0; setSleep(0); } }]) });
 
-/* ============ Liquid Glass 背景屈折(ミニプレイヤー / 上部タブバー) ============
-   背後のコンテンツ(#main)を複製してガラス内に敷き、縁だけ強く曲げる変位マップ(SVG feDisplacementMap)で屈折。
-   RGBで曲げ量をずらして色収差も出す。backdrop-filter+url()が使えないSafari/iPadでも動く方式。 */
-const RF = []; let RFG = 0, lensFid = '', rfRaf = 0, rfUntil = 0, rfT = 0, rfS = 0;
-const SVGNS = 'http://www.w3.org/2000/svg';
+/* ============ Liquid Glass 背景屈折エンジン (liquid-glass.js createGlass 統合) ============ */
+const RF = [];
+let rfRaf = 0, rfUntil = 0, rfT = 0;
 const glassOn = () => LS.get('rf', 'on') !== 'off';
-const glassItem = () => ({ label: (ja ? 'ガラスの屈折効果: ' : 'Glass refraction: ') + (glassOn() ? (ja ? 'オン' : 'On') : (ja ? 'オフ' : 'Off')), icon: glassOn() ? 'check' : 'xmark', act: () => { LS.set('rf', glassOn() ? 'off' : 'on'); document.body.classList.toggle('rf-off', !glassOn()); if (glassOn()) { rfClone(); rfSizes(); } toast(glassOn() ? (ja ? '屈折効果 オン' : 'Refraction on') : (ja ? '屈折効果 オフ' : 'Refraction off')); } });
-function sdRR(px, py, w, h, r) {
-  const dx = Math.abs(px - w / 2) - (w / 2 - r), dy = Math.abs(py - h / 2) - (h / 2 - r);
-  return Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) + Math.min(Math.max(dx, dy), 0) - r;
+const glassItem = () => ({
+  label: (ja ? 'ガラスの屈折効果: ' : 'Glass refraction: ') + (glassOn() ? (ja ? 'オン' : 'On') : (ja ? 'オフ' : 'Off')),
+  icon: glassOn() ? 'check' : 'xmark',
+  act: () => {
+    const next = !glassOn();
+    LS.set('rf', next ? 'on' : 'off');
+    document.body.classList.toggle('rf-off', !next);
+    updateGlassOptics();
+    if (next && engine !== 'blink') rfClone();
+    toast(next ? (ja ? '屈折効果 オン' : 'Refraction on') : (ja ? '屈折効果 オフ' : 'Refraction off'));
+  },
+});
+
+function glassOpticsFor(r) {
+  const on = glassOn();
+  const h = r.el.offsetHeight || 58;
+  const radius = Math.min(parseFloat(getComputedStyle(r.el).borderRadius) || 28, h / 2);
+  return {
+    hidden: !on,
+    radius,
+    refraction: Math.round((r.capsule ? 18 : 14) * ST.refr),
+    bezel: r.capsule ? .48 : .35,
+    curvature: 4,
+    ior: 1.5,
+    chroma: engine === 'blink' ? 0 : .12,
+    blur: Math.max(0, ST.blur * 1.4),
+    saturate: 1.38,
+    brightness: 1.03,
+    specular: .52,
+    specularWidth: 2,
+  };
 }
-function rfMap(w, h, B) {
-  const c = document.createElement('canvas'); c.width = w; c.height = h;
-  const g = c.getContext('2d'), im = g.createImageData(w, h), d = im.data, r = Math.min(h / 2, w / 2);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const px = x + .5, py = y + .5, depth = -sdRR(px, py, w, h, r); let dx = 0, dy = 0;
-    if (depth < B) {
-      const e = .75, gx = sdRR(px + e, py, w, h, r) - sdRR(px - e, py, w, h, r), gy = sdRR(px, py + e, w, h, r) - sdRR(px, py - e, w, h, r), gl = Math.hypot(gx, gy) || 1;
-      const s = Math.pow(1 - Math.max(0, depth) / B, 1.6);
-      dx = -gx / gl * s; dy = -gy / gl * s;          // 縁ほど内側の像を引き寄せる(凸レンズ)
-    }
-    const i = (y * w + x) * 4; d[i] = 128 + 127 * dx; d[i + 1] = 128 + 127 * dy; d[i + 2] = 128; d[i + 3] = 255;
-  }
-  g.putImageData(im, 0, 0); return c.toDataURL();
+
+function updateGlassOptics() {
+  RF.forEach(r => r.glass?.update(glassOpticsFor(r)));
 }
-function rfFilter(r) {
-  const { w, h, B } = r, url = rfMap(w, h, B), S0 = 2 * B * (r.k || 1.3); /* 縁の曲げ量=B*1.3: 縁の幅を超えて折り返し、文字が外側へ流れ反転して見える */
-  const nid = r.id + 'g' + (++RFG);
-  const f = document.createElementNS(SVGNS, 'filter');
-  f.id = nid; f.setAttribute('x', 0); f.setAttribute('y', 0); f.setAttribute('width', w); f.setAttribute('height', h);
-  f.setAttribute('filterUnits', 'userSpaceOnUse'); f.setAttribute('color-interpolation-filters', 'sRGB');
-  const ch = (k, sc, m) => `<feDisplacementMap in="SourceGraphic" in2="m" scale="${sc}" xChannelSelector="R" yChannelSelector="G" result="d${k}"/><feColorMatrix in="d${k}" type="matrix" values="${m}" result="c${k}"/>`;
-  f.innerHTML = `<feImage href="${url}" xlink:href="${url}" x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" result="m"/>`
-    + ch('r', S0, '1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0') + ch('g', S0 * .92, '0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 1 0') + ch('b', S0 * .84, '0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 1 0')
-    + '<feBlend in="cr" in2="cg" mode="screen" result="rg"/><feBlend in="rg" in2="cb" mode="screen"/>';
-  $('#rfdefs').appendChild(f); return nid;
-}
-function rfSizes() {
-  RF.forEach(r => {
-    const w = r.el.offsetWidth, h = r.el.offsetHeight; if (!w || !h || (w === r.w && h === r.h)) return;
-    r.w = w; r.h = h; r.B = Math.min(h * .4, 24); r.rfm.style.setProperty('--rfw', Math.max(4, Math.round(r.B * .28)) + 'px'); r.k = 1.6 * ST.refr; try { const nid = rfFilter(r); r.rfm.style.filter = r.rfm.style.webkitFilter = `url(#${nid})`; if (r.cur) { const o = document.getElementById(r.cur); if (o) o.remove(); } r.cur = nid; } catch {}
-  });
-}
+
 function rfClone() {
-  if (!glassOn()) return;
+  if (!glassOn() || engine === 'blink') return;
   const page = $('#main .page'); if (!page) return;
   RF.forEach(r => {
+    if (!r.rfc) return;
     const c = page.cloneNode(true); c.removeAttribute('id'); $$('[id]', c).forEach(e => e.removeAttribute('id')); c.setAttribute('aria-hidden', 'true');
     r.rfc.replaceChildren(c);
   });
@@ -1648,39 +1788,64 @@ function rfClone() {
 }
 function posIn(el) { let x = 0, y = 0, e = el; const app = $('#app'); while (e && e !== app) { x += e.offsetLeft; y += e.offsetTop; e = e.offsetParent; } return { x, y }; }
 function rfUpdate() {
-  rfRaf = 0; if (!glassOn()) return;
+  rfRaf = 0; if (!glassOn() || engine === 'blink') return;
   const mr = main.getBoundingClientRect(), cs = getComputedStyle(main);
   RF.forEach(r => {
-    if (!r.el.offsetWidth) return; const p = posIn(r.el);
+    if (!r.rfc || !r.el.offsetWidth) return;
+    const p = posIn(r.el);
     r.rfc.style.width = main.clientWidth + 'px'; r.rfc.style.padding = cs.padding;
     r.rfc.style.transform = `translate(${(mr.left - p.x).toFixed(1)}px,${(mr.top - main.scrollTop - p.y).toFixed(1)}px)`;
   });
   if (performance.now() < rfUntil) rfRaf = requestAnimationFrame(rfUpdate);
 }
-function rfKick(ms = 0) { rfUntil = Math.max(rfUntil, performance.now() + ms); if (!rfRaf) rfRaf = requestAnimationFrame(rfUpdate); }
+function rfKick(ms = 0) {
+  if (engine === 'blink') return;
+  rfUntil = Math.max(rfUntil, performance.now() + ms);
+  if (!rfRaf) rfRaf = requestAnimationFrame(rfUpdate);
+}
+function rfAttach(el, capsule = true, cloneOnly = false) {
+  if (!el) return;
+  if (engine === 'blink') {
+    if (cloneOnly) return;
+    const bg = document.createElement('span');
+    bg.className = 'lg-lens-bg'; bg.setAttribute('aria-hidden', 'true');
+    el.classList.add('rf', 'rf-bd'); el.prepend(bg);
+    const rec = { el, capsule, glass: null };
+    rec.glass = createGlass(bg, { mode: 'backdrop', fit: true, clip: true, ...glassOpticsFor(rec) });
+    RF.push(rec);
+    return;
+  }
+  const rfm = document.createElement('div');
+  rfm.className = 'rfm'; rfm.innerHTML = '<div class="rfc"></div>';
+  el.classList.add('rf'); el.prepend(rfm);
+  const rec = { el, capsule, rfm, rfc: rfm.firstChild, glass: null };
+  rec.glass = createGlass(rfm, { fit: true, ...glassOpticsFor(rec) });
+  RF.push(rec);
+}
 function rfInit() {
   document.body.classList.toggle('rf-off', !glassOn());
-  const svg = document.createElementNS(SVGNS, 'svg'); svg.setAttribute('width', 0); svg.setAttribute('height', 0); svg.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink');
-  svg.style.cssText = 'position:absolute;pointer-events:none'; svg.innerHTML = '<defs id="rfdefs"></defs>'; document.body.append(svg);
-  buildPhone(); [mini, $('#topbar .tbar'), $('#ptab .pt'), $('#ptab .ps')].forEach((el, i) => {
-    if (!el) return;
-    const rfm = document.createElement('div'); rfm.className = 'rfm'; rfm.innerHTML = '<div class="rfc"></div>';
-    el.classList.add('rf'); el.prepend(rfm);
-    RF.push({ el, rfm, rfc: rfm.firstChild, id: 'rf' + i, w: 0, h: 0 });
-  });
+  buildPhone();
+  rfAttach(mini, true);
+  rfAttach($('#topbar .tbar'), true);
+  rfAttach($('#ptab .ptbar'), true);
+  rfAttach($('#ptab .ps'), true);
+  if (engine === 'blink') {
+    rfAttach($('#sbopen'), true);
+    $$('#topbar .tright .ib').forEach(b => rfAttach(b, true));
+    rfAttach($('#menu'), false);
+    rfAttach($('#toast'), true);
+    return;
+  }
   new MutationObserver(() => { clearTimeout(rfT); rfT = setTimeout(rfClone, 90); }).observe(main, { childList: true, subtree: true, characterData: true });
   main.addEventListener('scroll', () => rfKick(), { passive: true });
-  const sched = () => { clearTimeout(rfS); rfS = setTimeout(() => { rfSizes(); rfKick(); }, 160); };
-  addEventListener('resize', sched);
-  if (window.ResizeObserver) { const ro = new ResizeObserver(sched); RF.forEach(r => ro.observe(r.el)); }
-  rfSizes(); rfClone(); rfKick(1000);
+  addEventListener('resize', () => rfKick(300));
+  rfClone(); rfKick(900);
 }
 
 /* ============ 起動 ============ */
 (async function init() {
   applySettings(); applyExtra();
   matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => applyAppearance(ST.ap));
-  ['top', 'bot'].forEach(k => { const d = document.createElement('div'); d.className = 'edge ' + k; $('#app').insertBefore(d, $('#mini')); });
   setSB(S.sb);
   buildTop(); applyMode(true); applyPhone(); rfInit();
   await idb.init();
@@ -1688,20 +1853,18 @@ function rfInit() {
   renderSidebar(); render(); ui();
   try { if (ST.resume) restoreResume(); } catch {}
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-    // v50: 新しいSWが有効になったら一度だけ再読み込み。起動・復帰のたびに更新を確認する
     const hadSW = !!navigator.serviceWorker.controller; let reloaded = false;
     navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadSW && !reloaded) { reloaded = true; location.reload(); } });
-    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => {
-      const check = () => reg.update().catch(() => {});
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg2 => {
+      const check = () => reg2.update().catch(() => {});
       check(); document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
     }).catch(() => {});
   }
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 })();
 
-/* ===== v35: 安定化・操作性 ===== */
+/* ============ 安定化・キーボード・ジェスチャー ============ */
 (() => {
-  // 通信が途切れて止まった場合: 8秒待っても再生が進まなければ同じ位置から読み直す(1曲につき2回まで)
   let stallT = 0;
   const clearStall = () => { clearTimeout(stallT); stallT = 0; };
   const armStall = () => {
@@ -1718,31 +1881,38 @@ function rfInit() {
   au.addEventListener('loadstart', () => { const c = cur(); if (c) c._stall = 0; });
   addEventListener('offline', () => toast(ja ? 'オフラインです(保存した曲は再生できます)' : 'You are offline (saved songs still play)', 3000));
   addEventListener('online', () => { toast(ja ? 'オンラインに戻りました' : 'Back online', 1800); if (wantPlay && au.paused && !au._userPaused && cur() && !cur().blob) au.play().catch(() => {}); });
-  // キーボード操作(iPad+キーボード/Mac)
+
   document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      if (menuEl.classList.contains('show')) { closeMenu(); return; }
+      const m = $('#modal'); if (m.classList.contains('show')) { m.classList.remove('show'); return; }
+      const st = $('#settings'); if (st) { st.classList.remove('show'); setTimeout(() => st.remove(), 380); return; }
+      const ac = $('#acct'); if (ac) { ac.classList.remove('show'); setTimeout(() => ac.remove(), 420); return; }
+      if (np.classList.contains('open')) { closeNP(); return; }
+    }
     if (e.target.closest && e.target.closest('input,textarea,[contenteditable]') || e.metaKey || e.ctrlKey || e.altKey) return;
-    if (e.code === 'Space') { e.preventDefault(); toggle(); }
+    if (e.code === 'Space') {
+      if (e.target.closest && e.target.closest('button,a,select,[role=radio],[role=menuitem],lg-switch,lg-slider,lg-button')) return;
+      e.preventDefault(); toggle();
+    }
     else if (e.key === 'ArrowRight') { if (e.shiftKey) next(); else if (isFinite(au.duration)) au.currentTime = Math.min(au.duration, au.currentTime + 10); }
     else if (e.key === 'ArrowLeft') { if (e.shiftKey) prev(); else au.currentTime = Math.max(0, au.currentTime - 10); }
     else if (e.key === 'ArrowUp') { vol.value = Math.min(1, +vol.value + .05); vol.dispatchEvent(new Event('input')); }
     else if (e.key === 'ArrowDown') { vol.value = Math.max(0, +vol.value - .05); vol.dispatchEvent(new Event('input')); }
-    else if (e.key === 'Escape') { if (np.classList.contains('open')) closeNP(); }
     else if (e.key === 'l' || e.key === 'L') { if (cur()) { openNP(); npMode('lyrics'); } }
   });
-  // 空のキュー表示
-  const q = np.querySelector('.nppanel'); if (q) new MutationObserver(() => { if (np.classList.contains('mode-queue') && !q.querySelector('.tr') && !q.querySelector('.qempty')) q.insertAdjacentHTML('beforeend', `<div class="ly qempty">${ja ? 'このキューにはミュージックがありません。' : 'There is no music in this queue.'}</div>`); }).observe(q, { childList: true });
-})();
 
-/* ===== v41: ジェスチャー(本家風) ===== */
-(() => {
+  const q = np.querySelector('.nppanel');
+  if (q) new MutationObserver(() => { if (np.classList.contains('mode-queue') && !q.querySelector('.tr') && !q.querySelector('.qempty')) q.insertAdjacentHTML('beforeend', `<div class="ly qempty">${ja ? 'このキューにはミュージックがありません。' : 'There is no music in this queue.'}</div>`); }).observe(q, { childList: true });
+
   const trOf = el => { const l = S.lists[el.dataset.l]; return l ? l[+el.dataset.i] : null; };
   let g = null, suppress = 0;
   const clear = () => { if (g) { clearTimeout(g.lp); if (g.el) { g.el.style.transition = 'transform .4s var(--spring)'; g.el.style.transform = ''; g.el.classList.remove('swr', 'swl'); } } g = null; };
   document.addEventListener('touchstart', e => {
     if (e.touches.length !== 1) return clear();
-    const el = e.target.closest('.tr[data-tid]'), tile = !el && e.target.closest('[data-act=play][data-l]');
-    const t0 = e.touches[0], tg = el || tile; if (!tg || e.target.closest('button,input')) return;
-    g = { el: el, tg, x: t0.clientX, y: t0.clientY, mode: 0, dx: 0 };
+    const el = e.target.closest('.tr[data-tid]'), tile2 = !el && e.target.closest('[data-act=play][data-l]');
+    const t0 = e.touches[0], tg = el || tile2; if (!tg || e.target.closest('button,input')) return;
+    g = { el, tg, x: t0.clientX, y: t0.clientY, mode: 0, dx: 0 };
     g.lp = setTimeout(() => { const tr = trOf(tg); if (g && g.mode === 0 && tr) { g.mode = 3; suppress = Date.now(); try { navigator.vibrate && navigator.vibrate(12); } catch {} trackMenu(tr, Math.min(g.x, innerWidth - 300), g.y, null, false); } }, 480);
   }, { passive: true });
   document.addEventListener('touchmove', e => {
@@ -1752,28 +1922,30 @@ function rfInit() {
       if (g.el && Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.6 && !np.classList.contains('open')) { g.mode = 1; clearTimeout(g.lp); g.el.style.transition = 'none'; }
       return;
     }
-    if (g.mode === 1) { e.cancelable && e.preventDefault(); g.dx = dx; const d = dx > 0 ? dx * .6 : dx * .6; g.el.style.transform = `translateX(${d}px)`; g.el.classList.toggle('swr', dx > 80); g.el.classList.toggle('swl', dx < -80); }
+    if (g.mode === 1) { e.cancelable && e.preventDefault(); g.dx = dx; g.el.style.transform = `translateX(${dx * .6}px)`; g.el.classList.toggle('swr', dx > 80); g.el.classList.toggle('swl', dx < -80); }
   }, { passive: false });
   document.addEventListener('touchend', () => {
     if (!g) return;
     if (g.mode === 1) {
       suppress = Date.now(); const tr = trOf(g.el), dx = g.dx;
       if (tr && dx > 80) { P.q.splice(P.i + 1, 0, resolve(tr)); if (P.i < 0) { P.i = 0; load(); } toast(ja ? '次に再生に追加しました' : 'Added to Play Next', 1500); }
-      else if (tr && dx < -80) { toggleFav(tr); toast(favs.has(resolve(tr).id) ? (ja ? 'お気に入りを解除しました' : 'Removed from Favorites') : (ja ? 'お気に入りに追加しました' : 'Added to Favorites'), 1500); }
+      else if (tr && dx < -80) {
+        const willFav = !favs.has(resolve(tr).id);
+        toggleFav(tr);
+        toast(willFav ? (ja ? 'お気に入りに追加しました' : 'Added to Favorites') : (ja ? 'お気に入りを解除しました' : 'Removed from Favorites'), 1500);
+      }
     }
     clear();
   }, { passive: true });
   document.addEventListener('touchcancel', clear, { passive: true });
   document.addEventListener('click', e => { if (Date.now() - suppress < 400) { e.stopPropagation(); e.preventDefault(); } }, true);
   document.addEventListener('contextmenu', e => { const el = e.target.closest('.tr[data-tid],[data-act=play][data-l]'); if (!el) return; const tr = trOf(el); if (tr) { e.preventDefault(); trackMenu(tr, e.clientX, e.clientY, null, false); } });
-  // ミニプレイヤー: 左右スワイプで曲送り・上スワイプで再生画面
-  const mi = $('.mi', mini); let m = null;
+
+  let m = null;
   mini.addEventListener('touchstart', e => { if (e.target.closest('.mi')) m = { x: e.touches[0].clientX, y: e.touches[0].clientY }; }, { passive: true });
   mini.addEventListener('touchend', e => {
     if (!m) return; const t0 = e.changedTouches[0], dx = t0.clientX - m.x, dy = t0.clientY - m.y; m = null;
     if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) { suppress = Date.now(); dx < 0 ? next() : prev(); mini.animate([{ transform: `translateX(${dx < 0 ? -24 : 24}px)`, opacity: .6 }, { transform: 'none', opacity: 1 }], { duration: 380, easing: 'cubic-bezier(.34,1.56,.64,1)' }); }
     else if (dy < -40 && Math.abs(dy) > Math.abs(dx)) { suppress = Date.now(); openNP(); }
   }, { passive: true });
-  // 選択中のタブを再タップで先頭へスクロール
-  document.addEventListener('click', e => { const b = e.target.closest('[data-tab]'); if (b && b.dataset.tab === S.tab && !np.classList.contains('open')) main.scrollTo({ top: 0, behavior: 'smooth' }); }, true);
 })();
